@@ -278,13 +278,11 @@ async def _sync_meters():
                             await tuya.set_switch(meter.device_id, False)
                             meter.is_connected = False
                             await save(db, meter)
-                            if meter.tenant:
-                                await save(db, Notification(
-                                    id=gen_uuid(), user=meter.tenant,
-                                    title="Power Disconnected — Zero Balance",
-                                    message="Your electricity has been disconnected. Top up to restore power.",
-                                    type="meter_disconnect",
-                                ))
+                            from api.v1.endpoints.meters import notify_meter_tenant
+                            await notify_meter_tenant(
+                                db, meter, "Power Disconnected — Zero Balance",
+                                "Your electricity has been disconnected. Top up to restore power.", "meter_disconnect",
+                            )
                         except Exception:
                             pass
 

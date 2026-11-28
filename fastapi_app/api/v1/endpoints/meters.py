@@ -69,6 +69,13 @@ async def _get_tenant_meter(db: AsyncSession, user: User) -> MeterDevice:
     return meter
 
 
+async def notify_meter_tenant(db: AsyncSession, meter: MeterDevice, title: str, message: str, type_: str) -> None:
+    """`meter.tenant` is a Tenant id; notifications are addressed to the tenant's user account."""
+    tenant = await db.get(Tenant, meter.tenant) if meter.tenant else None
+    if tenant and tenant.user:
+        await save(db, Notification(id=gen_uuid(), user=tenant.user, title=title, message=message, type=type_))
+
+
 # ── schemas ───────────────────────────────────────────────────────────────────
 
 class RegisterMeter(BaseModel):
@@ -108,7 +115,7 @@ async def register_meter(
     unit = await find_one(db, Unit, Unit.id == body.unit_id, Unit.is_active == True)
     if not unit:
         raise HTTPException(status_code=404, detail="Unit not found")
-    await require_estate_access(db, user, unit.estate)
+    await require_estate_access(db, user, unit.estate, "manager")
 
     existing = await find_one(db, MeterDevice, MeterDevice.device_id == body.device_id)
     if existing and existing.is_active:
@@ -369,7 +376,7 @@ async def update_meter(
                            MeterDevice.is_active == True)
     if not meter:
         raise HTTPException(status_code=404, detail="Meter not found")
-    await require_estate_access(db, user, meter.estate)
+    await require_estate_access(db, user, meter.estate, "manager")
 
     for k, v in body.model_dump(exclude_none=True).items():
         setattr(meter, k, v)
@@ -391,7 +398,7 @@ async def delete_meter(
     meter = await find_one(db, MeterDevice, MeterDevice.id == meter_id)
     if not meter:
         raise HTTPException(status_code=404, detail="Meter not found")
-    await require_estate_access(db, user, meter.estate)
+    await require_estate_access(db, user, meter.estate, "manager")
     meter.is_active = False
     await save(db, meter)
     return {"success": True, "message": "Meter unassigned"}
@@ -967,7 +974,7 @@ async def disconnect_meter(
                            MeterDevice.is_active == True)
     if not meter:
         raise HTTPException(status_code=404, detail="Meter not found")
-    await require_estate_access(db, user, meter.estate)
+    await require_estate_access(db, user, meter.estate, "manager")
 
     if settings.TUYA_CLIENT_ID:
         await tuya.set_switch(meter.device_id, False)
@@ -975,16 +982,11 @@ async def disconnect_meter(
     meter.is_connected = False
     await save(db, meter)
 
-    # Notify tenant
-    if meter.tenant:
-        notif = Notification(
-            id=gen_uuid(), user=meter.tenant,
-            title="Power Disconnected",
-            message="Your electricity has been disconnected by the estate manager. "
-                    "Please contact them or top up your meter balance.",
-            type="meter_disconnect",
-        )
-        await save(db, notif)
+    await notify_meter_tenant(
+        db, meter, "Power Disconnected",
+        "Your electricity has been disconnected by the estate manager. Please contact them or top up your meter balance.",
+        "meter_disconnect",
+    )
 
     return {"success": True, "message": "Meter disconnected"}
 
@@ -1001,7 +1003,7 @@ async def reconnect_meter(
                            MeterDevice.is_active == True)
     if not meter:
         raise HTTPException(status_code=404, detail="Meter not found")
-    await require_estate_access(db, user, meter.estate)
+    await require_estate_access(db, user, meter.estate, "manager")
 
     if settings.TUYA_CLIENT_ID:
         await tuya.set_switch(meter.device_id, True)
@@ -1009,14 +1011,7 @@ async def reconnect_meter(
     meter.is_connected = True
     await save(db, meter)
 
-    if meter.tenant:
-        notif = Notification(
-            id=gen_uuid(), user=meter.tenant,
-            title="Power Reconnected",
-            message="Your electricity has been restored. Welcome back!",
-            type="meter_reconnect",
-        )
-        await save(db, notif)
+    await notify_meter_tenant(db, meter, "Power Reconnected", "Your electricity has been restored. Welcome back!", "meter_reconnect")
 
     return {"success": True, "message": "Meter reconnected"}
 
@@ -1035,7 +1030,7 @@ async def reset_meter_baseline(
                            MeterDevice.is_active == True)
     if not meter:
         raise HTTPException(status_code=404, detail="Meter not found")
-    await require_estate_access(db, user, meter.estate)
+    await require_estate_access(db, user, meter.estate, "manager")
 
     meter.baseline_kwh = meter.last_kwh
     meter.baseline_date = utcnow()
