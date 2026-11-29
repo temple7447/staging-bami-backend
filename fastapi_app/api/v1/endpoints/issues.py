@@ -36,8 +36,7 @@ async def create_issue(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    issue = Issue(id=gen_uuid(), **body.model_dump(), reporter=user.id,
-                  owner_id=str(user.id) if hasattr(Issue, "owner_id") else None)
+    issue = Issue(id=gen_uuid(), **body.model_dump(), reporter=user.id)
     await save(db, issue)
 
     asyncio.ensure_future(fire_event("issue_reported", str(user.id), {
