@@ -1,6 +1,6 @@
 from fastapi import APIRouter, HTTPException, Depends, status, Query
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func
+from sqlalchemy import select, func, update
 from datetime import datetime, timedelta
 from typing import Optional
 import hashlib, secrets, random, re
@@ -19,7 +19,7 @@ from core.security import (
     decode_refresh_token, password_fingerprint, get_current_user, require_super_admin,
 )
 from core.database import get_db
-from core.db_helpers import find_one, find_all, save
+from core.db_helpers import find_one, find_all, save, count
 from core.contact_unique import ensure_unique_contact, is_placeholder_email, is_valid_phone, real_email
 from utils.email_service import send_welcome_email, send_password_reset
 from utils.tenant_helpers import generate_temp_password
@@ -265,6 +265,13 @@ async def sign_my_agreement(
 _STAFF_ROLE_HINTS = {"wash_staff", "business_owner", "manager", "super_manager", "admin", "super_admin"}
 
 
+# A texted code is too weak a key for accounts that run the platform or a business.
+_NO_OTP_ROLES = {"super_admin", "admin", "super_manager", "manager", "business_owner"}
+_OTP_MAX_TRIES = 5          # wrong guesses allowed per code
+_OTP_MAX_PER_15_MIN = 3     # codes sent per number
+_OTP_MAX_PER_DAY = 10
+
+
 def _phone_user_dict(user: User) -> dict:
     return {
         "id": user.id,
@@ -281,7 +288,15 @@ async def send_phone_otp(body: dict, db: AsyncSession = Depends(get_db)):
     if not re.match(r"^\+?\d{10,15}$", phone):
         raise HTTPException(status_code=400, detail="Enter a valid phone number")
 
-    code = f"{random.randint(0, 999999):06d}"
+    # Limits are kept in the database so they hold across restarts and workers,
+    # and are matched on the last 10 digits so +234… and 0… count as one number.
+    now = utcnow()
+    for window, limit in ((timedelta(minutes=15), _OTP_MAX_PER_15_MIN), (timedelta(days=1), _OTP_MAX_PER_DAY)):
+        sent = await count(db, PhoneOtp, PhoneOtp.phone.like(f"%{phone[-10:]}"), PhoneOtp.created_at >= now - window)
+        if sent >= limit:
+            raise HTTPException(status_code=429, detail="Too many codes requested. Please try again later.")
+
+    code = f"{secrets.randbelow(1_000_000):06d}"
     request_id = gen_uuid()
     expires_at = utcnow() + timedelta(minutes=10)
     otp = PhoneOtp(id=gen_uuid(), request_id=request_id, phone=phone,
@@ -307,6 +322,14 @@ async def verify_phone_otp(body: dict, db: AsyncSession = Depends(get_db)):
         raise HTTPException(status_code=400, detail="This code has expired. Request a new one.")
     if otp.expires_at < utcnow():
         raise HTTPException(status_code=400, detail="This code has expired. Request a new one.")
+    # Count the try before checking it, in one statement, so parallel guesses
+    # cannot get past the limit.
+    tried = await db.execute(
+        update(PhoneOtp).where(PhoneOtp.id == otp.id, PhoneOtp.attempts < _OTP_MAX_TRIES)
+        .values(attempts=PhoneOtp.attempts + 1))
+    await db.commit()
+    if not tried.rowcount:
+        raise HTTPException(status_code=429, detail="Too many wrong attempts. Request a new code.")
     if not verify_password(code, otp.code_hash):
         raise HTTPException(status_code=400, detail="That code does not match. Please try again.")
 
@@ -316,6 +339,8 @@ async def verify_phone_otp(body: dict, db: AsyncSession = Depends(get_db)):
     user = await find_one(db, User, User.phone == otp.phone)
     if not user and not name:
         raise HTTPException(status_code=400, detail="Tell us your name to finish setting up.")
+    if user and (user.role in _NO_OTP_ROLES or not user.is_active):
+        raise HTTPException(status_code=403, detail="This account cannot sign in with a code. Use your password.")
 
     otp.consumed = True
     await save(db, otp)

@@ -12,7 +12,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import func, select
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from jose import JWTError, jwt
 
 from models.carwash import (
@@ -139,6 +139,16 @@ async def _accessible_station_ids(db: AsyncSession, user: User) -> list[str]:
     return list(ids)
 
 
+async def _station_revenue(db: AsyncSession, station_ids: list[str], since: datetime):
+    result = await db.execute(
+        select(func.coalesce(func.sum(CarWashQrPayment.amount), 0))
+        .join(CarWashOrder, CarWashOrder.id == CarWashQrPayment.order_id)
+        .where(CarWashOrder.station_id.in_(station_ids),
+               CarWashQrPayment.status == "paid", CarWashQrPayment.paid_at >= since)
+    )
+    return result.scalar() or 0
+
+
 async def _get_station_or_404(db: AsyncSession, station_id: str) -> CarWashStation:
     station = await find_one(db, CarWashStation, CarWashStation.id == station_id, CarWashStation.is_active == True)
     if not station:
@@ -172,9 +182,7 @@ async def get_carwash_overview_all(
 
     orders_today = await count(db, CarWashOrder, CarWashOrder.station_id.in_(ids),
                                CarWashOrder.created_at >= today_start)
-    revenue_30d = await sum_col(db, Transaction, Transaction.amount,
-                                Transaction.type == "car_wash_payment", Transaction.status == "completed",
-                                Transaction.created_at >= thirty_ago)
+    revenue_30d = await _station_revenue(db, ids, thirty_ago)
     open_tickets = await count(db, CarWashSupportTicket, CarWashSupportTicket.station_id.in_(ids),
                                CarWashSupportTicket.status == "open")
 
@@ -289,12 +297,8 @@ async def get_station_overview(
                                CarWashOrder.created_at >= today_start)
     completed_today = await count(db, CarWashOrder, CarWashOrder.station_id == station_id,
                                   CarWashOrder.status == "completed", CarWashOrder.updated_at >= today_start)
-    revenue_today = await sum_col(db, Transaction, Transaction.amount,
-                                  Transaction.type == "car_wash_payment", Transaction.status == "completed",
-                                  Transaction.created_at >= today_start)
-    revenue_30d = await sum_col(db, Transaction, Transaction.amount,
-                                Transaction.type == "car_wash_payment", Transaction.status == "completed",
-                                Transaction.created_at >= thirty_ago)
+    revenue_today = await _station_revenue(db, [station_id], today_start)
+    revenue_30d = await _station_revenue(db, [station_id], thirty_ago)
     open_tickets = await count(db, CarWashSupportTicket, CarWashSupportTicket.station_id == station_id,
                                CarWashSupportTicket.status == "open")
 
@@ -386,11 +390,8 @@ async def add_station_staff(
         await save(db, user)
         await save(db, Wallet(id=gen_uuid(), user_id=user.id, balance=0, currency="NGN"))
         created = True
-    elif body.sendCredentials:
-        password = generate_temp_password(6)
-        user.password = hash_password(password)
-        user.email_verified = True
-        await save(db, user)
+    # An existing account keeps its password: adding someone to a station must
+    # never give the person adding them a way into that account.
 
     members = [m for m in (station.members or [])
                if not (isinstance(m, dict) and m.get("user_id") == user.id)]
@@ -464,7 +465,7 @@ async def remove_station_staff(
 class ServiceCreate(BaseModel):
     name: str
     description: Optional[str] = None
-    base_price: float
+    base_price: float = Field(ge=0, allow_inf_nan=False)
     duration_min: int = 30
     kind: str = "queue"   # queue | slot
 
@@ -472,7 +473,7 @@ class ServiceCreate(BaseModel):
 class ServiceUpdate(BaseModel):
     name: Optional[str] = None
     description: Optional[str] = None
-    base_price: Optional[float] = None
+    base_price: Optional[float] = Field(None, ge=0, allow_inf_nan=False)
     duration_min: Optional[int] = None
     kind: Optional[str] = None
 
@@ -498,7 +499,7 @@ async def create_station_service(
     user: User = Depends(get_current_user),
 ):
     await _get_station_or_404(db, station_id)
-    await require_station_access(db, user, station_id, "staff")
+    await require_station_access(db, user, station_id, "admin")
     if body.kind not in ("queue", "slot"):
         raise HTTPException(status_code=400, detail="kind must be 'queue' or 'slot'")
     service = CarWashService(id=gen_uuid(), station_id=station_id, **body.model_dump())
@@ -516,7 +517,7 @@ async def update_service(
     service = await find_one(db, CarWashService, CarWashService.id == service_id, CarWashService.is_active == True)
     if not service:
         raise HTTPException(status_code=404, detail="Service not found")
-    await require_station_access(db, user, service.station_id, "staff")
+    await require_station_access(db, user, service.station_id, "admin")
     for k, v in body.model_dump(exclude_none=True).items():
         setattr(service, k, v)
     service.updated_at = utcnow()
@@ -533,7 +534,7 @@ async def delete_service(
     service = await find_one(db, CarWashService, CarWashService.id == service_id, CarWashService.is_active == True)
     if not service:
         raise HTTPException(status_code=404, detail="Service not found")
-    await require_station_access(db, user, service.station_id, "staff")
+    await require_station_access(db, user, service.station_id, "admin")
     service.is_active = False
     service.updated_at = utcnow()
     await save(db, service)
@@ -543,12 +544,12 @@ async def delete_service(
 class AddonCreate(BaseModel):
     service_id: Optional[str] = None
     name: str
-    price: float
+    price: float = Field(ge=0, allow_inf_nan=False)
 
 
 class AddonUpdate(BaseModel):
     name: Optional[str] = None
-    price: Optional[float] = None
+    price: Optional[float] = Field(None, ge=0, allow_inf_nan=False)
 
 
 @router.get("/stations/{station_id}/addons")
@@ -571,7 +572,7 @@ async def create_station_addon(
     user: User = Depends(get_current_user),
 ):
     await _get_station_or_404(db, station_id)
-    await require_station_access(db, user, station_id, "staff")
+    await require_station_access(db, user, station_id, "admin")
     addon = CarWashAddon(id=gen_uuid(), station_id=station_id, **body.model_dump())
     await save(db, addon)
     return {"success": True, "data": _addon(addon)}
@@ -587,7 +588,7 @@ async def update_addon(
     addon = await find_one(db, CarWashAddon, CarWashAddon.id == addon_id, CarWashAddon.is_active == True)
     if not addon:
         raise HTTPException(status_code=404, detail="Add-on not found")
-    await require_station_access(db, user, addon.station_id, "staff")
+    await require_station_access(db, user, addon.station_id, "admin")
     for k, v in body.model_dump(exclude_none=True).items():
         setattr(addon, k, v)
     addon.updated_at = utcnow()
@@ -604,7 +605,7 @@ async def delete_addon(
     addon = await find_one(db, CarWashAddon, CarWashAddon.id == addon_id, CarWashAddon.is_active == True)
     if not addon:
         raise HTTPException(status_code=404, detail="Add-on not found")
-    await require_station_access(db, user, addon.station_id, "staff")
+    await require_station_access(db, user, addon.station_id, "admin")
     addon.is_active = False
     addon.updated_at = utcnow()
     await save(db, addon)
@@ -1020,6 +1021,8 @@ async def scan_qr(
                          "newWalletBalance": wallet.balance if wallet else None,
                          "transactionId": existing_tx.id}}
 
+    if qr.amount <= 0:
+        raise HTTPException(status_code=400, detail="This order has nothing to pay")
     wallet = await find_one(db, Wallet, Wallet.user_id == user.id)
     if not wallet or wallet.balance < qr.amount:
         raise HTTPException(status_code=400, detail="Insufficient wallet balance")
@@ -1064,6 +1067,10 @@ async def create_support_ticket(
     user: User = Depends(get_current_user),
 ):
     await _get_station_or_404(db, body.station_id)
+    if body.order_id:
+        order = await _get_order_or_404(db, body.order_id)
+        if order.user_id != user.id or order.station_id != body.station_id:
+            raise HTTPException(status_code=404, detail="Order not found")
     ticket = CarWashSupportTicket(id=gen_uuid(), user_id=user.id, **body.model_dump())
     await save(db, ticket)
     return {"success": True, "data": _ticket(ticket)}
@@ -1112,7 +1119,7 @@ async def get_ticket(
 class TicketResolve(BaseModel):
     resolution_note: Optional[str] = None
     refund: bool = False
-    refund_amount: Optional[float] = None
+    refund_amount: Optional[float] = Field(None, allow_inf_nan=False)
 
 
 @router.patch("/support-tickets/{ticket_id}/resolve")
@@ -1134,6 +1141,19 @@ async def resolve_ticket(
             raise HTTPException(status_code=400, detail="refund_amount must be positive")
         if ticket.refund_transaction_id:
             raise HTTPException(status_code=400, detail="A refund has already been issued for this ticket")
+        # Money leaves only on a station admin's say-so, and never more than the
+        # customer actually paid for that order (across all its tickets).
+        await require_station_access(db, user, ticket.station_id, "admin")
+        order = await find_one(db, CarWashOrder, CarWashOrder.id == ticket.order_id) if ticket.order_id else None
+        if not order or order.user_id != ticket.user_id or order.station_id != ticket.station_id or not order.paid_at:
+            raise HTTPException(status_code=400, detail="Only a ticket for a paid order can be refunded")
+        paid = await sum_col(db, CarWashQrPayment, CarWashQrPayment.amount,
+                             CarWashQrPayment.order_id == order.id, CarWashQrPayment.status == "paid")
+        refunded = await sum_col(db, CarWashSupportTicket, CarWashSupportTicket.refund_amount,
+                                 CarWashSupportTicket.order_id == order.id)
+        left = (paid or 0) - (refunded or 0)
+        if body.refund_amount > left:
+            raise HTTPException(status_code=400, detail=f"The most you can refund for this order is ₦{left:,.0f}")
 
         wallet = await find_one(db, Wallet, Wallet.user_id == ticket.user_id)
         if not wallet:
