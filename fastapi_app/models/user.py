@@ -1,6 +1,7 @@
-from sqlalchemy import String, Boolean, DateTime, JSON, Float, Integer, Text
+from sqlalchemy import String, Boolean, DateTime, JSON, Float, Integer, Text, event, insert
 from sqlalchemy.orm import Mapped, mapped_column
 from models.base import Base, gen_uuid
+from models.wallet import Wallet
 from datetime import datetime
 from utils.time_utils import utcnow
 
@@ -61,3 +62,11 @@ class User(Base):
     # elsewhere (transactions, signed tenancy agreements) reference this id
     # and must survive the account's deletion for accounting/dispute purposes.
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+@event.listens_for(User, "after_insert")
+def _create_wallet(mapper, connection, user: User) -> None:
+    """Every user has a wallet. Done here, in the same transaction as the user,
+    so no sign-up or onboarding path can forget it. Don't create one by hand."""
+    connection.execute(insert(Wallet.__table__).values(
+        id=gen_uuid(), user_id=user.id, balance=0, currency="NGN"))

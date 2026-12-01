@@ -71,9 +71,6 @@ async def register(body: RegisterRequest, db: AsyncSession = Depends(get_db)):
     )
     await save(db, user)
 
-    wallet = Wallet(id=gen_uuid(), user_id=user.id, balance=0, currency="NGN")
-    await save(db, wallet)
-
     await send_welcome_email(user.email, user.name, body.password, phone=user.phone or "")
 
     return {"success": True, **_session_tokens(user), "user": _user_dict(user)}
@@ -351,7 +348,6 @@ async def verify_phone_otp(body: dict, db: AsyncSession = Depends(get_db)):
                     password=hash_password(secrets.token_urlsafe(24)),
                     role="wash_customer", email_verified=True)
         await save(db, user)
-        await save(db, Wallet(id=gen_uuid(), user_id=user.id, balance=0, currency="NGN"))
 
     user.last_login = utcnow()
     await save(db, user)
@@ -556,7 +552,6 @@ async def onboard_business_owner(
                  password=hash_password(password), role="business_owner",
                  created_by=actor.id, email_verified=True)
     await save(db, owner)
-    await save(db, Wallet(id=gen_uuid(), user_id=owner.id, balance=0, currency="NGN"))
     await _assign_owned_estates(db, owner.id, estate_ids, actor.id)
 
     data = await _serialize_business_owner(db, owner)
@@ -725,7 +720,6 @@ async def onboard_manager(
                    password=hash_password(password), role="manager",
                    created_by=actor.id, email_verified=True)
     await save(db, manager)
-    await save(db, Wallet(id=gen_uuid(), user_id=manager.id, balance=0, currency="NGN"))
 
     data = await _serialize_manager(db, manager)
     if send_creds:
@@ -880,7 +874,6 @@ async def onboard_vendor(
                   password=hash_password(password), role="vendor",
                   created_by=actor.id, email_verified=True)
     await save(db, vendor)
-    await save(db, Wallet(id=gen_uuid(), user_id=vendor.id, balance=0, currency="NGN"))
 
     data = await _serialize_vendor(db, vendor)
     if send_creds:

@@ -337,6 +337,14 @@ class StaffUpdate(BaseModel):
     role: str
 
 
+def _may_reset(station: CarWashStation, actor: User, target: User) -> bool:
+    """Who may set a new password for a worker: only the station admin, only for
+    a car-wash worker account, and only one that admin created (or the platform
+    admin). Anything wider would let an owner take over someone else's account."""
+    return (station_role(station, actor) == "admin" and target.role == "wash_staff"
+            and (actor.role == "super_admin" or target.created_by == actor.id))
+
+
 @router.get("/stations/{station_id}/staff")
 async def list_station_staff(
     station_id: str,
@@ -353,12 +361,14 @@ async def list_station_staff(
         u = await db.get(User, m.get("user_id")) if m.get("user_id") else None
         out.append({
             "userId": m.get("user_id"), "email": (real_email(u.email if u else m.get("email")) or ""),
+            "phone": (u.phone if u else None),
+            "canResetPassword": bool(u) and _may_reset(station, user, u),
             "name": (u.name if u else None), "role": m.get("role"),
             "isActive": (u.is_active if u else None),
         })
     return {
         "success": True,
-        "owner": ({"userId": owner.id, "email": real_email(owner.email) or "", "name": owner.name, "role": "admin"} if owner else None),
+        "owner": ({"userId": owner.id, "email": real_email(owner.email) or "", "phone": owner.phone, "name": owner.name, "role": "admin"} if owner else None),
         "members": out,
     }
 
@@ -398,7 +408,6 @@ async def add_station_staff(
                     password=hash_password(password), role="wash_staff",
                     created_by=actor.id, email_verified=True)
         await save(db, user)
-        await save(db, Wallet(id=gen_uuid(), user_id=user.id, balance=0, currency="NGN"))
         created = True
     # An existing account keeps its password: adding someone to a station must
     # never give the person adding them a way into that account.
@@ -419,8 +428,38 @@ async def add_station_staff(
 
     return {"success": True, "message": "Staff assigned",
             "data": {"userId": user.id, "email": real_mail or "", "name": user.name,
+                     "phone": user.phone or phone,
                      "role": role, "accountCreated": created, "credentialsSent": credentials_sent,
-                     "login": cred.get("login"), "tempPassword": cred.get("temp_password")}}
+                     "login": cred.get("login"),
+                     # Shown to the admin who just created the account, so they can
+                     # pass it on if the text message fails. Never for existing accounts.
+                     "tempPassword": password if created else None}}
+
+
+@router.post("/stations/{station_id}/staff/{user_id}/reset-password")
+async def reset_station_staff_password(
+    station_id: str,
+    user_id: str,
+    db: AsyncSession = Depends(get_db),
+    actor: User = Depends(get_current_user),
+):
+    """A new temporary password for a worker, for the admin to pass on."""
+    station = await _get_station_or_404(db, station_id)
+    await require_station_access(db, actor, station_id, "admin")
+    if not any(isinstance(m, dict) and m.get("user_id") == user_id for m in (station.members or [])):
+        raise HTTPException(status_code=404, detail="Staff member not found on this station")
+    worker = await db.get(User, user_id)
+    if not worker or not worker.is_active or not _may_reset(station, actor, worker):
+        raise HTTPException(status_code=403, detail="You can't reset this person's password. "
+                                                    "They can use 'Forgot password' to get a code.")
+    password = generate_temp_password(6)
+    worker.password = hash_password(password)
+    await save(db, worker)
+    cred = await deliver_credentials(worker.name, real_email(worker.email), worker.phone, password)
+    return {"success": True, "message": "New password created",
+            "data": {"userId": worker.id, "name": worker.name, "phone": worker.phone,
+                     "email": real_email(worker.email) or "", "tempPassword": password,
+                     "credentialsSent": bool(cred.get("channels"))}}
 
 
 @router.put("/stations/{station_id}/staff/{user_id}")

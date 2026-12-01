@@ -19,7 +19,6 @@ from schemas.unit import UnitCreate, UnitUpdate
 from core.security import get_current_user, hash_password, require_super_admin
 from core.database import get_db
 from core.authz import require_estate_access, has_property_role, property_role, require_estate_role, PROPERTY_ROLES, accessible_estate_ids
-from models.wallet import Wallet
 from utils.tenant_helpers import generate_temp_password
 from utils.email_service import send_welcome_email
 from utils.onboarding import login_identity, deliver_credentials
@@ -632,7 +631,6 @@ async def assign_estate_lawyer(
                 created_by=user.id, email_verified=True,
             )
             await save(db, lawyer)
-            await save(db, Wallet(id=gen_uuid(), user_id=lawyer.id, balance=0, currency="NGN"))
 
     await save(db, lawyer)
 
@@ -986,7 +984,6 @@ async def add_estate_member(
                     password=hash_password(password), role="manager",
                     assigned_estates=[estate_id], created_by=actor.id, email_verified=True)
         await save(db, user)
-        await save(db, Wallet(id=gen_uuid(), user_id=user.id, balance=0, currency="NGN"))
         created = True
     else:
         assigned = list(user.assigned_estates or [])

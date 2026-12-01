@@ -191,8 +191,6 @@ async def create_tenant(
                         password=hash_password(generated_password), role="tenant",
                         phone=phone or None, created_by=user.id, email_verified=True)
         await save(db, new_user)
-        wallet = Wallet(id=gen_uuid(), user_id=new_user.id, balance=0.0, currency="NGN")
-        await save(db, wallet)
         user_id = new_user.id
 
     # Displace existing tenants in this unit
@@ -1090,8 +1088,6 @@ async def resend_tenant_credentials(
                        password=hash_password(generated_password), role="tenant",
                        phone=phone or None, created_by=user.id, email_verified=True)
         await save(db, account)
-        if not await find_one(db, Wallet, Wallet.user_id == account.id):
-            await save(db, Wallet(id=gen_uuid(), user_id=account.id, balance=0.0, currency="NGN"))
 
     if tenant.user != account.id:
         tenant.user = account.id
