@@ -5,11 +5,19 @@ platform's existing Wallet/Transaction ledger (see wallet.py, meters.py's
 topup_my_meter for the debit pattern this file's QR-scan mirrors) rather than
 a separate wallet system — top-ups happen through the existing bank-deposits
 flow in misc.py, nothing new needed there."""
+import io
+import logging
+import re
 import uuid
+from collections import Counter
 from datetime import datetime, timedelta
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+import cloudinary, cloudinary.uploader
+from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, Form
+from fastapi.concurrency import run_in_threadpool
+from PIL import Image
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import func, select
 from pydantic import BaseModel, Field
@@ -18,7 +26,7 @@ from jose import JWTError, jwt
 from models.carwash import (
     CarWashStation, CarWashVehicle, CarWashService, CarWashAddon,
     CarWashOrder, CarWashOrderItem, CarWashStatusEvent, CarWashQrPayment,
-    CarWashSupportTicket,
+    CarWashSupportTicket, CarWashRecord,
 )
 from models.user import User
 from models.wallet import Wallet
@@ -42,6 +50,7 @@ from utils.time_utils import utcnow
 from utils import sms_service
 
 router = APIRouter(prefix="/carwash", tags=["Car Wash"])
+logger = logging.getLogger("bamihost")
 ADMIN_ROLES = {"super_admin", "admin", "super_manager", "business_owner"}
 
 _QR_TYP = "carwash_qr"
@@ -1183,3 +1192,159 @@ async def resolve_ticket(
     ticket.updated_at = utcnow()
     await save(db, ticket)
     return {"success": True, "data": _ticket(ticket)}
+
+
+# ── daily wash records (photo of every car washed) ───────────────────────────
+
+_PAYMENT_METHODS = ("cash", "transfer", "pos", "none")
+_MAX_PHOTO_BYTES = 10 * 1024 * 1024
+_LAGOS = timedelta(hours=1)   # West Africa Time: UTC+1 all year
+
+
+def _record(r: CarWashRecord, worker_name: Optional[str] = None, repeat: bool = False) -> dict:
+    return {
+        "id": r.id, "station_id": r.station_id, "worker_id": r.worker_id, "worker_name": worker_name,
+        "plate": r.plate, "photo_url": r.photo_url, "service_id": r.service_id,
+        "service_name": r.service_name, "amount": r.amount, "payment_method": r.payment_method,
+        # Marked as UTC so phones and browsers show local time, not UTC.
+        "washed_at": r.washed_at.isoformat() + "Z", "voided": r.voided_at is not None,
+        "void_reason": r.void_reason, "repeat_today": repeat,
+    }
+
+
+def _upload_photo(data: bytes, station_id: str) -> dict:
+    cloudinary.config(cloud_name=settings.CLOUDINARY_CLOUD_NAME, api_key=settings.CLOUDINARY_API_KEY,
+                      api_secret=settings.CLOUDINARY_API_SECRET)
+    return cloudinary.uploader.upload(data, folder=f"bamihost/carwash/{station_id}", resource_type="image")
+
+
+@router.post("/stations/{station_id}/records", status_code=201)
+async def create_wash_record(
+    station_id: str,
+    photo: UploadFile = File(...),
+    plate: str = Form(...),
+    client_ref: str = Form(..., min_length=8, max_length=64),
+    amount: float = Form(0, ge=0, le=10_000_000, allow_inf_nan=False),
+    payment_method: str = Form("cash"),
+    service_id: Optional[str] = Form(None),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    await _get_station_or_404(db, station_id)
+    await require_station_access(db, user, station_id, "staff")
+    worker_id, worker_name = user.id, user.name
+
+    async def already_saved():
+        return await find_one(db, CarWashRecord, CarWashRecord.worker_id == worker_id,
+                              CarWashRecord.client_ref == client_ref)
+
+    if existing := await already_saved():
+        return {"success": True, "data": _record(existing, worker_name)}
+
+    plate = " ".join(plate.upper().split())
+    plate_key = re.sub(r"[^A-Z0-9]", "", plate)
+    if not 3 <= len(plate_key) <= 12 or len(plate) > 20:
+        raise HTTPException(status_code=400, detail="Enter the car's plate number")
+    if payment_method not in _PAYMENT_METHODS:
+        raise HTTPException(status_code=400, detail="Choose how the customer paid")
+    if payment_method == "none":
+        amount = 0
+    elif amount <= 0:
+        raise HTTPException(status_code=400, detail="Enter the amount the customer paid")
+
+    service = None
+    if service_id:
+        service = await find_one(db, CarWashService, CarWashService.id == service_id,
+                                 CarWashService.station_id == station_id, CarWashService.is_active == True)
+        if not service:
+            raise HTTPException(status_code=404, detail="Service not found at this station")
+
+    data = await photo.read(_MAX_PHOTO_BYTES + 1)
+    if len(data) > _MAX_PHOTO_BYTES:
+        raise HTTPException(status_code=413, detail="That photo is too large")
+    try:
+        Image.open(io.BytesIO(data)).verify()
+    except Exception:
+        raise HTTPException(status_code=400, detail="A photo of the car is required")
+    try:
+        uploaded = await run_in_threadpool(_upload_photo, data, station_id)
+    except Exception as e:  # noqa: BLE001
+        logger.error("[CARWASH] photo upload failed: %s", e)
+        raise HTTPException(status_code=502, detail="Couldn't upload the photo. Please try again.")
+
+    record = CarWashRecord(
+        id=gen_uuid(), station_id=station_id, worker_id=worker_id, client_ref=client_ref,
+        plate=plate, plate_key=plate_key, photo_url=uploaded["secure_url"],
+        photo_public_id=uploaded.get("public_id"), service_id=service.id if service else None,
+        service_name=service.name if service else None, amount=amount, payment_method=payment_method,
+        washed_at=utcnow(),
+    )
+    try:
+        await save(db, record)
+    except IntegrityError:  # the same upload arrived twice at once
+        await db.rollback()
+        return {"success": True, "data": _record(await already_saved(), worker_name)}
+    return {"success": True, "data": _record(record, worker_name)}
+
+
+@router.get("/stations/{station_id}/records")
+async def list_wash_records(
+    station_id: str,
+    day: Optional[str] = None,   # YYYY-MM-DD in Nigerian time; default today
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Station admins see every record; a worker sees their own."""
+    station = await _get_station_or_404(db, station_id)
+    await require_station_access(db, user, station_id, "staff")
+    try:
+        date = datetime.strptime(day, "%Y-%m-%d") if day else (utcnow() + _LAGOS).replace(
+            hour=0, minute=0, second=0, microsecond=0)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="day must look like 2026-01-31")
+    start = date - _LAGOS
+    records = await find_all(db, CarWashRecord, CarWashRecord.station_id == station_id,
+                             CarWashRecord.washed_at >= start, CarWashRecord.washed_at < start + timedelta(days=1),
+                             order_by=CarWashRecord.washed_at.desc())
+    # Repeats are judged across the whole station, even when a worker sees only their own.
+    seen = Counter(r.plate_key for r in records if r.voided_at is None)
+    is_admin = station_role(station, user) == "admin"
+    if not is_admin:
+        records = [r for r in records if r.worker_id == user.id]
+
+    names = {}
+    for wid in {r.worker_id for r in records}:
+        w = await db.get(User, wid)
+        names[wid] = w.name if w else None
+    live = [r for r in records if r.voided_at is None]
+    by_method = {m: sum(r.amount for r in live if r.payment_method == m) for m in _PAYMENT_METHODS if m != "none"}
+    return {
+        "success": True,
+        "day": date.strftime("%Y-%m-%d"),
+        "summary": {"cars": len(live), "amount": sum(r.amount for r in live), **by_method},
+        "data": [_record(r, names.get(r.worker_id), r.voided_at is None and seen[r.plate_key] > 1) for r in records],
+    }
+
+
+class RecordVoid(BaseModel):
+    reason: str = Field(min_length=3, max_length=500)
+
+
+@router.patch("/records/{record_id}/void")
+async def void_wash_record(
+    record_id: str,
+    body: RecordVoid,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    record = await find_one(db, CarWashRecord, CarWashRecord.id == record_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="Record not found")
+    await require_station_access(db, user, record.station_id, "admin")
+    if record.voided_at:
+        raise HTTPException(status_code=400, detail="This record is already cancelled")
+    record.voided_at = utcnow()
+    record.voided_by = user.id
+    record.void_reason = body.reason.strip()
+    await save(db, record)
+    return {"success": True, "data": _record(record)}

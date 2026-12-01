@@ -1,4 +1,4 @@
-from sqlalchemy import String, Boolean, DateTime, JSON, Integer, Text
+from sqlalchemy import String, Boolean, DateTime, JSON, Integer, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 from models.base import Base, Money, gen_uuid
 from datetime import datetime
@@ -159,3 +159,30 @@ class CarWashSupportTicket(Base):
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class CarWashRecord(Base):
+    """One washed car, photographed by a worker. Needs no customer account: the
+    plate is what ties visits together, and what a customer is matched on when
+    they are onboarded later. Records are cancelled (voided), never deleted."""
+    __tablename__ = "car_wash_records"
+    # client_ref makes a retried upload (poor network) save only once.
+    __table_args__ = (UniqueConstraint("worker_id", "client_ref", name="uq_car_wash_records_client_ref"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=gen_uuid)
+    station_id: Mapped[str] = mapped_column(String(36), index=True)
+    worker_id: Mapped[str] = mapped_column(String(36), index=True)
+    client_ref: Mapped[str] = mapped_column(String(64))
+    plate: Mapped[str] = mapped_column(String(20))
+    # Letters and digits only, upper case — "abc 123-de" and "ABC123DE" are one car.
+    plate_key: Mapped[str] = mapped_column(String(20), index=True)
+    photo_url: Mapped[str] = mapped_column(Text)
+    photo_public_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    service_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    service_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    amount: Mapped[float] = mapped_column(Money, default=0.0)
+    payment_method: Mapped[str] = mapped_column(String(20), default="cash")  # cash|transfer|pos|none
+    washed_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)  # server clock, UTC
+    voided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    voided_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    void_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
