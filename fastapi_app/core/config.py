@@ -83,18 +83,29 @@ class Settings(BaseSettings):
     TUYA_ELECTRICITY_RATE: float = 70.0   # ₦ per kWh default tariff
 
     # ── OpenRouter ─────────────────────────────────────────────────────────
-    # When OPENROUTER_API_KEY is set, ALL AI (text, images, document search)
-    # goes through OpenRouter and AI_PROVIDER below is ignored. Remove the key
-    # to go back to the direct providers. https://openrouter.ai/keys
+    # With OPENROUTER_API_KEY set, AI text and plate reading go through
+    # OpenRouter and AI_PROVIDER below is ignored. https://openrouter.ai/keys
     OPENROUTER_API_KEY: str = ""
     OPENROUTER_BASE_URL: str = "https://openrouter.ai/api/v1"
-    OPENROUTER_MODEL_FAST: str = "deepseek/deepseek-v4.1-flash"
-    OPENROUTER_MODEL_DEEP: str = "deepseek/deepseek-v4.1-flash"
-    OPENROUTER_IMAGE_MODEL: str = "google/gemini-2.5-flash-image"
+    # Free models (":free"): no charge, but rate limited, and their hosts may
+    # keep and train on what is sent.
+    OPENROUTER_MODEL_FAST: str = "nvidia/nemotron-3.5-lightning:free"
+    OPENROUTER_MODEL_DEEP: str = "nvidia/nemotron-3.5-lightning:free"
     # Reads text in photos (car wash plate numbers). Must accept image input.
-    OPENROUTER_VISION_MODEL: str = "google/gemini-3.1-flash-lite"
-    # Keep the same model as EMBED_MODEL, or the document index must be rebuilt.
-    OPENROUTER_EMBED_MODEL: str = "google/gemini-embedding-001"
+    OPENROUTER_VISION_MODEL: str = "nvidia/nemotron-3.5-super-vl:free"
+    # Must be true for free models to work: it allows hosts that keep prompts.
+    # While false, free models are not used and AI_PROVIDER stays in charge.
+    OPENROUTER_ALLOW_DATA_COLLECTION: bool = False
+    # Empty = images and document search stay on Gemini (GEMINI_API_KEY).
+    # No free image model exists; changing the embedding model means the
+    # document index has to be rebuilt.
+    OPENROUTER_IMAGE_MODEL: str = ""
+    OPENROUTER_EMBED_MODEL: str = ""
+
+    @property
+    def openrouter_active(self) -> bool:
+        free = any(m.endswith(":free") for m in (self.OPENROUTER_MODEL_FAST, self.OPENROUTER_MODEL_DEEP))
+        return bool(self.OPENROUTER_API_KEY) and (self.OPENROUTER_ALLOW_DATA_COLLECTION or not free)
 
     # ── AI provider ────────────────────────────────────────────────────────
     # Which LLM backend the app uses for all text/reasoning calls.

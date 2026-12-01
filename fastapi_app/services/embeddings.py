@@ -21,8 +21,12 @@ _BASE = "https://generativelanguage.googleapis.com/v1beta"
 _BATCH = 90
 
 
+def _use_openrouter() -> bool:
+    return bool(settings.OPENROUTER_API_KEY and settings.OPENROUTER_EMBED_MODEL)
+
+
 def is_configured() -> bool:
-    return bool(settings.OPENROUTER_API_KEY or settings.GEMINI_API_KEY)
+    return bool(_use_openrouter() or settings.GEMINI_API_KEY)
 
 
 async def _embed_openrouter(texts: list[str]) -> list[list[float]]:
@@ -60,7 +64,7 @@ async def embed_texts(texts: list[str]) -> list[list[float]]:
     """
     if not texts:
         return []
-    if settings.OPENROUTER_API_KEY:
+    if _use_openrouter():
         return await _embed_openrouter(texts)
     if not settings.GEMINI_API_KEY:
         logger.warning("[EMBED] GEMINI_API_KEY not set — cannot embed")

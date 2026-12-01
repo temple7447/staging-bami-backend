@@ -46,7 +46,7 @@ _openai = None
 
 
 def _provider() -> str:
-    if settings.OPENROUTER_API_KEY:
+    if settings.openrouter_active:
         return "openrouter"
     p = (settings.AI_PROVIDER or "deepseek").lower()
     return p if p in _MODELS else "deepseek"
@@ -94,8 +94,8 @@ def _extra(uses_tools: bool = False) -> dict:
     """OpenRouter-only request options, passed to the OpenAI SDK."""
     if _provider() != "openrouter":
         return {}
-    # data_collection=deny: never route to a host that keeps prompts for training.
-    routing: dict = {"data_collection": "deny"}
+    # "deny" never routes to a host that keeps prompts for training.
+    routing: dict = {"data_collection": "allow" if settings.OPENROUTER_ALLOW_DATA_COLLECTION else "deny"}
     if uses_tools:
         # Only hosts that honour every parameter sent (including a forced tool).
         routing["require_parameters"] = True
@@ -274,7 +274,8 @@ async def complete(
 
 
 def can_read_images() -> bool:
-    return bool(settings.OPENROUTER_API_KEY)
+    free = settings.OPENROUTER_VISION_MODEL.endswith(":free")
+    return settings.openrouter_active and (settings.OPENROUTER_ALLOW_DATA_COLLECTION or not free)
 
 
 async def read_image(system: str, prompt: str, jpeg: bytes, max_tokens: int = 50, timeout: float = 20) -> str:

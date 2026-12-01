@@ -23,8 +23,12 @@ GEMINI_URL = (
 )
 
 
+def _use_openrouter() -> bool:
+    return bool(settings.OPENROUTER_API_KEY and settings.OPENROUTER_IMAGE_MODEL)
+
+
 def is_image_gen_configured() -> bool:
-    return bool((settings.OPENROUTER_API_KEY or settings.GEMINI_API_KEY) and settings.CLOUDINARY_CLOUD_NAME)
+    return bool((_use_openrouter() or settings.GEMINI_API_KEY) and settings.CLOUDINARY_CLOUD_NAME)
 
 
 async def _generate_openrouter(prompt: str) -> bytes | None:
@@ -46,7 +50,7 @@ async def _generate_openrouter(prompt: str) -> bytes | None:
 
 async def generate_image_bytes(prompt: str) -> bytes | None:
     """Generate an image from a text prompt. Returns raw bytes or None."""
-    if settings.OPENROUTER_API_KEY:
+    if _use_openrouter():
         return await _generate_openrouter(prompt)
     if not settings.GEMINI_API_KEY:
         logger.warning("[IMAGE_GEN] GEMINI_API_KEY not set — skipping image generation")
