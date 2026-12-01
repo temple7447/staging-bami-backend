@@ -23,6 +23,11 @@ class CarWashStation(Base):
     opens_at: Mapped[str | None] = mapped_column(String(20), nullable=True)
     closes_at: Mapped[str | None] = mapped_column(String(20), nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    # What the station does: "car_wash" or "charging" (phone charging). Staff, logins
+    # and access rules are shared by both.
+    kind: Mapped[str] = mapped_column(String(20), default="car_wash", server_default="car_wash")
+    # Charging stations: {"prices": {"phone": {"standard": 300, "fast": 500}}, "slots": 20, "overdue_hours": 12}
+    settings: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
     created_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
     updated_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
@@ -188,6 +193,46 @@ class CarWashRecord(Base):
     list_price: Mapped[float | None] = mapped_column(Money, nullable=True)
     payment_method: Mapped[str] = mapped_column(String(20), default="cash")  # cash|transfer|pos|none
     washed_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)  # server clock, UTC
+    voided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    voided_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    void_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class ChargeTicket(Base):
+    """One device handed in to be charged. The photo, tag and pickup code protect
+    both the customer and the business if a phone is disputed or collected by the
+    wrong person. Cancelled (voided), never deleted."""
+    __tablename__ = "charge_tickets"
+    __table_args__ = (UniqueConstraint("worker_id", "client_ref", name="uq_charge_tickets_client_ref"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=gen_uuid)
+    station_id: Mapped[str] = mapped_column(String(36), index=True)
+    worker_id: Mapped[str] = mapped_column(String(36), index=True)
+    client_ref: Mapped[str] = mapped_column(String(64))
+    tag: Mapped[int] = mapped_column(Integer)            # the number on the sticker
+    slot: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    device_type: Mapped[str] = mapped_column(String(20))  # phone|tablet|powerbank|laptop|other
+    charge_type: Mapped[str] = mapped_column(String(20))  # standard|fast
+    brand: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    model: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    condition: Mapped[str | None] = mapped_column(Text, nullable=True)   # damage seen at drop-off
+    photo_url: Mapped[str] = mapped_column(Text)
+    photo_public_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    customer_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    customer_phone: Mapped[str] = mapped_column(String(20))
+    customer_key: Mapped[str] = mapped_column(String(12), index=True)   # last 10 digits
+    price: Mapped[float] = mapped_column(Money, default=0.0)            # set price at drop-off
+    amount_paid: Mapped[float | None] = mapped_column(Money, nullable=True)
+    payment_method: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="charging", index=True)  # charging|ready|collected|void
+    code_hash: Mapped[str] = mapped_column(String(64))
+    code_attempts: Mapped[int] = mapped_column(Integer, default=0)
+    code_resends: Mapped[int] = mapped_column(Integer, default=0)
+    received_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
+    ready_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    collected_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    collected_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    collected_note: Mapped[str | None] = mapped_column(Text, nullable=True)   # e.g. admin override reason
     voided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     voided_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
     void_reason: Mapped[str | None] = mapped_column(Text, nullable=True)

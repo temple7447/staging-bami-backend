@@ -79,6 +79,7 @@ def _station(s: CarWashStation, user: Optional[User] = None) -> dict:
         "id": s.id, "name": s.name, "slug": s.slug, "description": s.description,
         "address": s.address, "owner": s.owner, "members": s.members or [],
         "opens_at": s.opens_at, "closes_at": s.closes_at,
+        "kind": s.kind, "settings": s.settings or {},
         "is_active": s.is_active, "created_at": s.created_at, "updated_at": s.updated_at,
         "my_role": station_role(s, user) if user is not None else None,
     }
@@ -214,19 +215,22 @@ async def get_carwash_overview_all(
 
 @router.get("/stations")
 async def list_stations(
+    kind: str = Query("car_wash"),   # car_wash | charging | all (older apps send nothing)
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
     ids = await _accessible_station_ids(db, user)
     if not ids:
         return {"success": True, "count": 0, "data": []}
+    kinds = ("car_wash", "charging") if kind == "all" else (kind,)
     items = await find_all(db, CarWashStation, CarWashStation.id.in_(ids), CarWashStation.is_active == True,
-                           order_by=CarWashStation.created_at.desc())
+                           CarWashStation.kind.in_(kinds), order_by=CarWashStation.created_at.desc())
     return {"success": True, "count": len(items), "data": [_station(s, user) for s in items]}
 
 
 class StationCreate(_Body):
     name: str
+    kind: str = Field("car_wash", pattern="^(car_wash|charging)$")
     description: Optional[str] = None
     address: Optional[str] = None
     opens_at: Optional[str] = None
