@@ -54,6 +54,8 @@ class CarWashService(Base):
     name: Mapped[str] = mapped_column(String(255))
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     base_price: Mapped[float] = mapped_column(Money, default=0.0)
+    # {"suv": 3000, ...}: price per car type; types not listed use base_price.
+    type_prices: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     duration_min: Mapped[int] = mapped_column(Integer, default=30)
     kind: Mapped[str] = mapped_column(String(20), default="queue")  # queue | slot
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -181,6 +183,9 @@ class CarWashRecord(Base):
     service_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     service_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     amount: Mapped[float] = mapped_column(Money, default=0.0)
+    vehicle_type: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    # The set price when the wash was recorded, to compare with what was taken.
+    list_price: Mapped[float | None] = mapped_column(Money, nullable=True)
     payment_method: Mapped[str] = mapped_column(String(20), default="cash")  # cash|transfer|pos|none
     washed_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)  # server clock, UTC
     voided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

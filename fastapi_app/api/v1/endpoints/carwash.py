@@ -6,6 +6,7 @@ topup_my_meter for the debit pattern this file's QR-scan mirrors) rather than
 a separate wallet system — top-ups happen through the existing bank-deposits
 flow in misc.py, nothing new needed there."""
 import io
+import json
 import logging
 import re
 import uuid
@@ -20,7 +21,8 @@ from PIL import Image, ImageOps
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import func, select
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
+from middleware.camelize import _snake_to_camel
 from jose import JWTError, jwt
 
 from models.carwash import (
@@ -55,6 +57,7 @@ logger = logging.getLogger("bamihost")
 ADMIN_ROLES = {"super_admin", "admin", "super_manager", "business_owner"}
 
 _QR_TYP = "carwash_qr"
+VEHICLE_TYPES = ("saloon", "suv", "pickup", "bus", "truck", "tricycle", "motorcycle")
 _FORWARD_TRANSITIONS = {
     "scheduled": {"queued", "cancelled"},
     "queued": {"in_wash", "cancelled"},
@@ -62,6 +65,11 @@ _FORWARD_TRANSITIONS = {
     "drying": {"ready", "cancelled"},
     "ready": {"completed"},
 }
+
+
+class _Body(BaseModel):
+    """Request bodies accept both base_price and basePrice (the website sends camelCase)."""
+    model_config = ConfigDict(alias_generator=_snake_to_camel, populate_by_name=True)
 
 
 # ── serializers ────────────────────────────────────────────────────────────────
@@ -88,6 +96,8 @@ def _service(sv: CarWashService) -> dict:
     return {
         "id": sv.id, "station_id": sv.station_id, "name": sv.name,
         "description": sv.description, "base_price": sv.base_price,
+        # A list, not a map: the JSON key conversion must not rename car types.
+        "type_prices": [{"type": t, "price": p} for t, p in (sv.type_prices or {}).items()],
         "duration_min": sv.duration_min, "kind": sv.kind, "is_active": sv.is_active,
         "created_at": sv.created_at, "updated_at": sv.updated_at,
     }
@@ -215,7 +225,7 @@ async def list_stations(
     return {"success": True, "count": len(items), "data": [_station(s, user) for s in items]}
 
 
-class StationCreate(BaseModel):
+class StationCreate(_Body):
     name: str
     description: Optional[str] = None
     address: Optional[str] = None
@@ -223,7 +233,7 @@ class StationCreate(BaseModel):
     closes_at: Optional[str] = None
 
 
-class StationUpdate(BaseModel):
+class StationUpdate(_Body):
     name: Optional[str] = None
     description: Optional[str] = None
     address: Optional[str] = None
@@ -325,7 +335,7 @@ async def get_station_overview(
 
 # ── station staff ────────────────────────────────────────────────────────────
 
-class StaffAssign(BaseModel):
+class StaffAssign(_Body):
     name: str
     email: Optional[str] = None
     role: str = "staff"   # staff | admin
@@ -333,7 +343,7 @@ class StaffAssign(BaseModel):
     sendCredentials: bool = True
 
 
-class StaffUpdate(BaseModel):
+class StaffUpdate(_Body):
     role: str
 
 
@@ -511,20 +521,34 @@ async def remove_station_staff(
 
 # ── services & addons ────────────────────────────────────────────────────────
 
-class ServiceCreate(BaseModel):
+def _check_type_prices(prices: Optional[dict]) -> Optional[dict]:
+    if prices is None:
+        return None
+    if any(t not in VEHICLE_TYPES or not 0 <= p <= 10_000_000 for t, p in prices.items()):
+        raise HTTPException(status_code=400, detail="Check the car type prices")
+    return prices
+
+
+def _price_for(service: CarWashService, vehicle_type: Optional[str]) -> float:
+    return (service.type_prices or {}).get(vehicle_type or "", service.base_price)
+
+
+class ServiceCreate(_Body):
     name: str
     description: Optional[str] = None
     base_price: float = Field(ge=0, allow_inf_nan=False)
     duration_min: int = 30
     kind: str = "queue"   # queue | slot
+    type_prices: Optional[dict[str, float]] = None
 
 
-class ServiceUpdate(BaseModel):
+class ServiceUpdate(_Body):
     name: Optional[str] = None
     description: Optional[str] = None
     base_price: Optional[float] = Field(None, ge=0, allow_inf_nan=False)
     duration_min: Optional[int] = None
     kind: Optional[str] = None
+    type_prices: Optional[dict[str, float]] = None
 
 
 @router.get("/stations/{station_id}/services")
@@ -551,6 +575,7 @@ async def create_station_service(
     await require_station_access(db, user, station_id, "admin")
     if body.kind not in ("queue", "slot"):
         raise HTTPException(status_code=400, detail="kind must be 'queue' or 'slot'")
+    _check_type_prices(body.type_prices)
     service = CarWashService(id=gen_uuid(), station_id=station_id, **body.model_dump())
     await save(db, service)
     return {"success": True, "data": _service(service)}
@@ -567,6 +592,7 @@ async def update_service(
     if not service:
         raise HTTPException(status_code=404, detail="Service not found")
     await require_station_access(db, user, service.station_id, "admin")
+    _check_type_prices(body.type_prices)
     for k, v in body.model_dump(exclude_none=True).items():
         setattr(service, k, v)
     service.updated_at = utcnow()
@@ -590,13 +616,13 @@ async def delete_service(
     return {"success": True, "message": "Service deleted"}
 
 
-class AddonCreate(BaseModel):
+class AddonCreate(_Body):
     service_id: Optional[str] = None
     name: str
     price: float = Field(ge=0, allow_inf_nan=False)
 
 
-class AddonUpdate(BaseModel):
+class AddonUpdate(_Body):
     name: Optional[str] = None
     price: Optional[float] = Field(None, ge=0, allow_inf_nan=False)
 
@@ -663,7 +689,7 @@ async def delete_addon(
 
 # ── vehicles (customer self-service) ─────────────────────────────────────────
 
-class VehicleCreate(BaseModel):
+class VehicleCreate(_Body):
     make: str
     model: str
     year: Optional[int] = None
@@ -672,7 +698,7 @@ class VehicleCreate(BaseModel):
     is_default: Optional[bool] = None
 
 
-class VehicleUpdate(BaseModel):
+class VehicleUpdate(_Body):
     make: Optional[str] = None
     model: Optional[str] = None
     year: Optional[int] = None
@@ -773,7 +799,7 @@ async def delete_vehicle(
 
 # ── orders ────────────────────────────────────────────────────────────────────
 
-class OrderCreate(BaseModel):
+class OrderCreate(_Body):
     station_id: str
     vehicle_id: str
     service_id: str
@@ -897,7 +923,7 @@ async def get_order(
                                       "items": [_order_item(i) for i in items]}}
 
 
-class OrderStatusUpdate(BaseModel):
+class OrderStatusUpdate(_Body):
     status: str
     note: Optional[str] = None
 
@@ -941,7 +967,7 @@ async def update_order_status(
     return {"success": True, "data": _order(order)}
 
 
-class OrderCancel(BaseModel):
+class OrderCancel(_Body):
     reason: Optional[str] = None
 
 
@@ -1021,7 +1047,7 @@ async def get_qr_status(
     return {"success": True, "data": _qr(qr)}
 
 
-class QrScan(BaseModel):
+class QrScan(_Body):
     qrToken: str
 
 
@@ -1102,7 +1128,7 @@ async def scan_qr(
 
 # ── support tickets ───────────────────────────────────────────────────────────
 
-class TicketCreate(BaseModel):
+class TicketCreate(_Body):
     station_id: str
     order_id: Optional[str] = None
     subject: str
@@ -1165,7 +1191,7 @@ async def get_ticket(
     return {"success": True, "data": _ticket(ticket)}
 
 
-class TicketResolve(BaseModel):
+class TicketResolve(_Body):
     resolution_note: Optional[str] = None
     refund: bool = False
     refund_amount: Optional[float] = Field(None, allow_inf_nan=False)
@@ -1247,6 +1273,8 @@ def _record(r: CarWashRecord, worker_name: Optional[str] = None, repeat: bool = 
         "plate": r.plate, "photo_url": r.photo_url, "service_id": r.service_id,
         "service_name": r.service_name, "amount": r.amount, "payment_method": r.payment_method,
         # Marked as UTC so phones and browsers show local time, not UTC.
+        "vehicle_type": r.vehicle_type, "list_price": r.list_price,
+        "below_price": r.list_price is not None and r.amount < r.list_price,
         "washed_at": r.washed_at.isoformat() + "Z", "voided": r.voided_at is not None,
         "void_reason": r.void_reason, "repeat_today": repeat,
     }
@@ -1259,11 +1287,23 @@ def _upload_photo(data: bytes, station_id: str) -> dict:
 
 
 _PLATE_SYSTEM = (
-    "You read vehicle registration plates from photos taken at a car wash in Nigeria. "
-    "Reply with only the characters of the main car's plate number, as printed (letters, digits, "
-    "spaces and hyphens). Leave out the state name and slogan. If no plate is visible, or you "
-    "cannot read every character with confidence, reply exactly NONE. Never guess."
+    "You look at photos taken at a car wash in Nigeria. Reply with only JSON: "
+    '{"plate": "...", "type": "..."}. '
+    "plate: the characters of the main vehicle's plate number as printed, without the state name "
+    'or slogan; use "NONE" if you cannot read every character with confidence. Never guess it. '
+    "type: one of " + ", ".join(VEHICLE_TYPES) + ' (saloon includes hatchbacks), or "NONE".'
 )
+
+
+def _parse_scan(answer: str) -> tuple[Optional[str], Optional[str]]:
+    """-> (plate, vehicle_type) from the model's reply; None for anything unclear."""
+    match = re.search(r"\{.*?\}", answer, re.S)
+    try:
+        got = json.loads(match.group(0)) if match else {}
+    except ValueError:
+        got = {}
+    kind = str(got.get("type", "")).strip().lower()
+    return _clean_plate(str(got.get("plate", "NONE"))), kind if kind in VEHICLE_TYPES else None
 
 
 def _clean_plate(answer: str) -> Optional[str]:
@@ -1295,7 +1335,7 @@ async def read_plate(
     await _get_station_or_404(db, station_id)
     await require_station_access(db, user, station_id, "staff")
     if not llm.can_read_images():
-        return {"success": True, "data": {"available": False, "plate": None}}
+        return {"success": True, "data": {"available": False, "plate": None, "vehicle_type": None}}
     data = await photo.read(_MAX_PHOTO_BYTES + 1)
     if len(data) > _MAX_PHOTO_BYTES:
         raise HTTPException(status_code=413, detail="That photo is too large")
@@ -1304,11 +1344,12 @@ async def read_plate(
     except Exception:
         raise HTTPException(status_code=400, detail="A photo of the car is required")
     try:
-        plate = _clean_plate(await llm.read_image(_PLATE_SYSTEM, "What is the plate number?", jpeg))
+        plate, kind = _parse_scan(await llm.read_image(
+            _PLATE_SYSTEM, "Plate number and vehicle type?", jpeg, max_tokens=80))
     except Exception as e:  # noqa: BLE001 - the worker can always type it
         logger.warning("[CARWASH] plate reading failed: %s", e)
-        plate = None
-    return {"success": True, "data": {"available": True, "plate": plate}}
+        plate, kind = None, None
+    return {"success": True, "data": {"available": True, "plate": plate, "vehicle_type": kind}}
 
 
 @router.post("/stations/{station_id}/records", status_code=201)
@@ -1320,6 +1361,7 @@ async def create_wash_record(
     amount: float = Form(0, ge=0, le=10_000_000, allow_inf_nan=False),
     payment_method: str = Form("cash"),
     service_id: Optional[str] = Form(None),
+    vehicle_type: Optional[str] = Form(None),
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
@@ -1352,6 +1394,9 @@ async def create_wash_record(
         if not service:
             raise HTTPException(status_code=404, detail="Service not found at this station")
 
+    if vehicle_type and vehicle_type not in VEHICLE_TYPES:
+        raise HTTPException(status_code=400, detail="Choose the car type")
+
     data = await photo.read(_MAX_PHOTO_BYTES + 1)
     if len(data) > _MAX_PHOTO_BYTES:
         raise HTTPException(status_code=413, detail="That photo is too large")
@@ -1370,7 +1415,8 @@ async def create_wash_record(
         plate=plate, plate_key=plate_key, photo_url=uploaded["secure_url"],
         photo_public_id=uploaded.get("public_id"), service_id=service.id if service else None,
         service_name=service.name if service else None, amount=amount, payment_method=payment_method,
-        washed_at=utcnow(),
+        washed_at=utcnow(), vehicle_type=vehicle_type or None,
+        list_price=_price_for(service, vehicle_type) if service else None,
     )
     try:
         await save(db, record)
@@ -1414,12 +1460,13 @@ async def list_wash_records(
     return {
         "success": True,
         "day": date.strftime("%Y-%m-%d"),
-        "summary": {"cars": len(live), "amount": sum(r.amount for r in live), **by_method},
+        "summary": {"cars": len(live), "amount": sum(r.amount for r in live), **by_method,
+                    "types": [{"type": t, "cars": n} for t, n in Counter(r.vehicle_type for r in live if r.vehicle_type).most_common()]},
         "data": [_record(r, names.get(r.worker_id), r.voided_at is None and seen[r.plate_key] > 1) for r in records],
     }
 
 
-class RecordVoid(BaseModel):
+class RecordVoid(_Body):
     reason: str = Field(min_length=3, max_length=500)
 
 
@@ -1441,3 +1488,34 @@ async def void_wash_record(
     record.void_reason = body.reason.strip()
     await save(db, record)
     return {"success": True, "data": _record(record)}
+
+
+@router.get("/stations/{station_id}/statistics")
+async def wash_statistics(
+    station_id: str,
+    days: int = Query(30, ge=1, le=366),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Station admin only: totals, car types and the cars that come most often."""
+    await _get_station_or_404(db, station_id)
+    await require_station_access(db, user, station_id, "admin")
+    records = await find_all(db, CarWashRecord, CarWashRecord.station_id == station_id,
+                             CarWashRecord.voided_at == None,  # noqa: E711
+                             CarWashRecord.washed_at >= utcnow() - timedelta(days=days),
+                             order_by=CarWashRecord.washed_at.asc())
+    cars: dict[str, dict] = {}
+    for r in records:
+        car = cars.setdefault(r.plate_key, {"visits": 0, "amount": 0})
+        car.update(plate=r.plate, visits=car["visits"] + 1, amount=car["amount"] + r.amount,
+                   last_visit=r.washed_at.isoformat() + "Z",
+                   vehicle_type=r.vehicle_type or car.get("vehicle_type"))
+    frequent = sorted((c for c in cars.values() if c["visits"] > 1), key=lambda c: (-c["visits"], -c["amount"]))
+    types = Counter(r.vehicle_type or "unknown" for r in records)
+    return {"success": True, "data": {
+        "days": days, "washes": len(records), "amount": sum(r.amount for r in records),
+        "unique_cars": len(cars), "returning_cars": len(frequent),
+        "below_price": sum(1 for r in records if r.list_price is not None and r.amount < r.list_price),
+        "types": [{"type": t, "cars": n} for t, n in types.most_common()],
+        "frequent": frequent[:20],
+    }}
