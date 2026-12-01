@@ -16,7 +16,7 @@ from typing import Optional
 import cloudinary, cloudinary.uploader
 from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, Form
 from fastapi.concurrency import run_in_threadpool
-from PIL import Image
+from PIL import Image, ImageOps
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import func, select
@@ -48,6 +48,7 @@ from utils.email_service import send_welcome_email
 from utils.onboarding import login_identity, deliver_credentials
 from utils.time_utils import utcnow
 from utils import sms_service
+from services import llm
 
 router = APIRouter(prefix="/carwash", tags=["Car Wash"])
 logger = logging.getLogger("bamihost")
@@ -1216,6 +1217,59 @@ def _upload_photo(data: bytes, station_id: str) -> dict:
     cloudinary.config(cloud_name=settings.CLOUDINARY_CLOUD_NAME, api_key=settings.CLOUDINARY_API_KEY,
                       api_secret=settings.CLOUDINARY_API_SECRET)
     return cloudinary.uploader.upload(data, folder=f"bamihost/carwash/{station_id}", resource_type="image")
+
+
+_PLATE_SYSTEM = (
+    "You read vehicle registration plates from photos taken at a car wash in Nigeria. "
+    "Reply with only the characters of the main car's plate number, as printed (letters, digits, "
+    "spaces and hyphens). Leave out the state name and slogan. If no plate is visible, or you "
+    "cannot read every character with confidence, reply exactly NONE. Never guess."
+)
+
+
+def _clean_plate(answer: str) -> Optional[str]:
+    """The model's reply as a plate, or None when it is anything else."""
+    plate = " ".join(answer.strip().strip(".\"'`*").upper().split())
+    if plate == "NONE" or len(plate) > 15 or not re.fullmatch(r"[A-Z0-9][A-Z0-9 -]*", plate):
+        return None
+    return plate if 5 <= len(re.sub(r"[^A-Z0-9]", "", plate)) <= 12 else None
+
+
+def _shrink(data: bytes) -> bytes:
+    """Upright, at most 1600px JPEG: cheaper to read, and drops location metadata."""
+    img = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGB")
+    img.thumbnail((1600, 1600))
+    out = io.BytesIO()
+    img.save(out, "JPEG", quality=85)
+    return out.getvalue()
+
+
+@router.post("/stations/{station_id}/plate-read")
+async def read_plate(
+    station_id: str,
+    photo: UploadFile = File(...),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Suggest the plate number in a photo. Only a suggestion: the worker confirms
+    or retypes it, and nothing is saved here. Never fails the worker's flow."""
+    await _get_station_or_404(db, station_id)
+    await require_station_access(db, user, station_id, "staff")
+    if not llm.can_read_images():
+        return {"success": True, "data": {"available": False, "plate": None}}
+    data = await photo.read(_MAX_PHOTO_BYTES + 1)
+    if len(data) > _MAX_PHOTO_BYTES:
+        raise HTTPException(status_code=413, detail="That photo is too large")
+    try:
+        jpeg = await run_in_threadpool(_shrink, data)
+    except Exception:
+        raise HTTPException(status_code=400, detail="A photo of the car is required")
+    try:
+        plate = _clean_plate(await llm.read_image(_PLATE_SYSTEM, "What is the plate number?", jpeg))
+    except Exception as e:  # noqa: BLE001 - the worker can always type it
+        logger.warning("[CARWASH] plate reading failed: %s", e)
+        plate = None
+    return {"success": True, "data": {"available": True, "plate": plate}}
 
 
 @router.post("/stations/{station_id}/records", status_code=201)

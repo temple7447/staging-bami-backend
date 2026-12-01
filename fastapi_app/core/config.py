@@ -91,6 +91,8 @@ class Settings(BaseSettings):
     OPENROUTER_MODEL_FAST: str = "deepseek/deepseek-v4.1-flash"
     OPENROUTER_MODEL_DEEP: str = "deepseek/deepseek-v4.1-flash"
     OPENROUTER_IMAGE_MODEL: str = "google/gemini-2.5-flash-image"
+    # Reads text in photos (car wash plate numbers). Must accept image input.
+    OPENROUTER_VISION_MODEL: str = "google/gemini-3.1-flash-lite"
     # Keep the same model as EMBED_MODEL, or the document index must be rebuilt.
     OPENROUTER_EMBED_MODEL: str = "google/gemini-embedding-001"
 

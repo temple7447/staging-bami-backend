@@ -20,6 +20,7 @@ canonical form; it's translated to OpenAI's function shape for DeepSeek.
 """
 from __future__ import annotations
 
+import base64
 import json
 import logging
 from dataclasses import dataclass
@@ -270,6 +271,25 @@ async def complete(
         except (json.JSONDecodeError, TypeError):
             tool_input = None
     return LLMResult(text=(msg.content or "").strip(), tool_input=tool_input)
+
+
+def can_read_images() -> bool:
+    return bool(settings.OPENROUTER_API_KEY)
+
+
+async def read_image(system: str, prompt: str, jpeg: bytes, max_tokens: int = 50, timeout: float = 20) -> str:
+    """Ask the vision model about one JPEG. OpenRouter only (see can_read_images)."""
+    url = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()
+    resp = await _openai_client().chat.completions.create(
+        model=settings.OPENROUTER_VISION_MODEL, max_tokens=max_tokens, temperature=0,
+        messages=[
+            {"role": "system", "content": system},
+            {"role": "user", "content": [{"type": "text", "text": prompt},
+                                         {"type": "image_url", "image_url": {"url": url}}]},
+        ],
+        timeout=timeout, **_extra(),
+    )
+    return (resp.choices[0].message.content or "").strip()
 
 
 async def text(system, prompt: str, tier: str = FAST, max_tokens: int = 400) -> str:
