@@ -186,7 +186,7 @@ async def generate_brand_identity(
     current_user: User = Depends(get_current_user),
 ):
     """Use AI to generate a complete brand identity from a business description."""
-    if not settings.ANTHROPIC_API_KEY:
+    if not llm.is_configured():
         raise HTTPException(503, "AI is not configured")
 
     vibe = f" The desired vibe is: {body.vibe}." if body.vibe else ""
@@ -296,7 +296,7 @@ async def generate_logo(
     from utils.image_gen import generate_and_store, is_image_gen_configured
 
     if not is_image_gen_configured():
-        raise HTTPException(503, "Image generation is not configured (GEMINI_API_KEY + Cloudinary)")
+        raise HTTPException(503, "Image generation is not configured (OPENROUTER_API_KEY or GEMINI_API_KEY, plus Cloudinary)")
 
     stored = await generate_and_store(
         _logo_prompt(body), folder=f"bamihost/brand/{current_user.id}/logos"

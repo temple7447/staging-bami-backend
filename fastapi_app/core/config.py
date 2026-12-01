@@ -82,6 +82,18 @@ class Settings(BaseSettings):
     TUYA_BASE_URL: str = "https://openapi.tuyaeu.com"
     TUYA_ELECTRICITY_RATE: float = 70.0   # ₦ per kWh default tariff
 
+    # ── OpenRouter ─────────────────────────────────────────────────────────
+    # When OPENROUTER_API_KEY is set, ALL AI (text, images, document search)
+    # goes through OpenRouter and AI_PROVIDER below is ignored. Remove the key
+    # to go back to the direct providers. https://openrouter.ai/keys
+    OPENROUTER_API_KEY: str = ""
+    OPENROUTER_BASE_URL: str = "https://openrouter.ai/api/v1"
+    OPENROUTER_MODEL_FAST: str = "deepseek/deepseek-v4.1-flash"
+    OPENROUTER_MODEL_DEEP: str = "deepseek/deepseek-v4.1-flash"
+    OPENROUTER_IMAGE_MODEL: str = "google/gemini-2.5-flash-image"
+    # Keep the same model as EMBED_MODEL, or the document index must be rebuilt.
+    OPENROUTER_EMBED_MODEL: str = "google/gemini-embedding-001"
+
     # ── AI provider ────────────────────────────────────────────────────────
     # Which LLM backend the app uses for all text/reasoning calls.
     #   "deepseek"  → DeepSeek (OpenAI-compatible API)  [current]

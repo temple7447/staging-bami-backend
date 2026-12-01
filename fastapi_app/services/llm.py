@@ -1,9 +1,9 @@
 """Provider-agnostic LLM wrapper.
 
-Every text/reasoning call in the app goes through here so the backend can switch
-between DeepSeek (OpenAI-compatible) and Anthropic Claude with a single env var,
-`AI_PROVIDER` (see core/config.py). Image generation is NOT handled here — it
-stays on Gemini (utils/image_gen.py), because DeepSeek has no image model.
+Every text/reasoning call in the app goes through here. With OPENROUTER_API_KEY
+set it uses OpenRouter; otherwise `AI_PROVIDER` picks DeepSeek or Anthropic
+Claude directly (see core/config.py). Images (utils/image_gen.py) and embeddings
+(services/embeddings.py) follow the same OpenRouter switch.
 
 Call sites use three entry points:
   - text(system, prompt, tier, max_tokens)                  -> str
@@ -45,12 +45,27 @@ _openai = None
 
 
 def _provider() -> str:
+    if settings.OPENROUTER_API_KEY:
+        return "openrouter"
     p = (settings.AI_PROVIDER or "deepseek").lower()
     return p if p in _MODELS else "deepseek"
 
 
+def provider_name() -> str:
+    return _provider()
+
+
+def is_configured() -> bool:
+    """True when the active provider has a key."""
+    return bool({"openrouter": settings.OPENROUTER_API_KEY,
+                 "anthropic": settings.ANTHROPIC_API_KEY,
+                 "deepseek": settings.DEEPSEEK_API_KEY}[_provider()])
+
+
 def _model(tier: str) -> str:
     prov = _provider()
+    if prov == "openrouter":
+        return settings.OPENROUTER_MODEL_DEEP if tier == DEEP else settings.OPENROUTER_MODEL_FAST
     return _MODELS[prov].get(tier, _MODELS[prov][FAST])
 
 
@@ -66,11 +81,25 @@ def _openai_client():
     global _openai
     if _openai is None:
         from openai import AsyncOpenAI
+        router = _provider() == "openrouter"
         _openai = AsyncOpenAI(
-            api_key=settings.DEEPSEEK_API_KEY,
-            base_url=settings.DEEPSEEK_BASE_URL,
+            api_key=settings.OPENROUTER_API_KEY if router else settings.DEEPSEEK_API_KEY,
+            base_url=settings.OPENROUTER_BASE_URL if router else settings.DEEPSEEK_BASE_URL,
         )
     return _openai
+
+
+def _extra(uses_tools: bool = False) -> dict:
+    """OpenRouter-only request options, passed to the OpenAI SDK."""
+    if _provider() != "openrouter":
+        return {}
+    # data_collection=deny: never route to a host that keeps prompts for training.
+    routing: dict = {"data_collection": "deny"}
+    if uses_tools:
+        # Only hosts that honour every parameter sent (including a forced tool).
+        routing["require_parameters"] = True
+    # Reasoning is on by default for some models and would use up max_tokens.
+    return {"extra_body": {"provider": routing, "reasoning": {"effort": "none"}}}
 
 
 def _normalize_system(system) -> str:
@@ -156,11 +185,11 @@ async def chat_with_tools(
         return ToolTurn(text=text.strip(), tool_calls=calls,
                         raw={"role": "assistant", "content": blocks})
 
-    # DeepSeek / OpenAI-compatible
+    # OpenRouter / DeepSeek (OpenAI-compatible)
     oai_messages = [{"role": "system", "content": system_str}] + messages if system_str else list(messages)
     resp = await _openai_client().chat.completions.create(
         model=model, max_tokens=max_tokens, messages=oai_messages,
-        tools=[_to_openai_tool(t) for t in tools])
+        tools=[_to_openai_tool(t) for t in tools], **_extra(uses_tools=True))
     msg = resp.choices[0].message
     calls = []
     raw_calls = []
@@ -232,7 +261,7 @@ async def complete(
         kwargs["tools"] = [_to_openai_tool(t) for t in tools]
         if tool_choice_name:
             kwargs["tool_choice"] = {"type": "function", "function": {"name": tool_choice_name}}
-    resp = await _openai_client().chat.completions.create(**kwargs)
+    resp = await _openai_client().chat.completions.create(**kwargs, **_extra(uses_tools=bool(tools)))
     msg = resp.choices[0].message
     tool_input = None
     if getattr(msg, "tool_calls", None):
@@ -270,7 +299,7 @@ async def stream_text(
     # DeepSeek / OpenAI-compatible
     oai_messages = [{"role": "system", "content": system_str}] + messages if system_str else list(messages)
     stream = await _openai_client().chat.completions.create(
-        model=model, max_tokens=max_tokens, messages=oai_messages, stream=True,
+        model=model, max_tokens=max_tokens, messages=oai_messages, stream=True, **_extra(),
     )
     async for chunk in stream:
         if not chunk.choices:

@@ -22,7 +22,34 @@ _BATCH = 90
 
 
 def is_configured() -> bool:
-    return bool(settings.GEMINI_API_KEY)
+    return bool(settings.OPENROUTER_API_KEY or settings.GEMINI_API_KEY)
+
+
+async def _embed_openrouter(texts: list[str]) -> list[list[float]]:
+    dim = settings.EMBED_DIM
+    out: list[list[float]] = []
+    async with httpx.AsyncClient(timeout=60) as client:
+        for i in range(0, len(texts), _BATCH):
+            batch = texts[i:i + _BATCH]
+            try:
+                r = await client.post(
+                    f"{settings.OPENROUTER_BASE_URL}/embeddings",
+                    headers={"Authorization": f"Bearer {settings.OPENROUTER_API_KEY}"},
+                    json={"model": settings.OPENROUTER_EMBED_MODEL, "dimensions": dim,
+                          "input": [(t or " ")[:8000] for t in batch]},
+                )
+                r.raise_for_status()
+                rows = sorted(r.json()["data"], key=lambda d: d["index"])
+                # Cut to EMBED_DIM in case `dimensions` is ignored: this model's
+                # shorter vectors are the first N values of the long one.
+                vecs = [d["embedding"][:dim] for d in rows]
+                if len(vecs) != len(batch) or any(len(v) != dim for v in vecs):
+                    raise ValueError("unexpected embedding response")
+                out.extend(vecs)
+            except Exception as e:
+                logger.error("[EMBED] OpenRouter batch %d failed: %s", i // _BATCH, e)
+                out.extend([[0.0] * dim for _ in batch])
+    return out
 
 
 async def embed_texts(texts: list[str]) -> list[list[float]]:
@@ -33,6 +60,8 @@ async def embed_texts(texts: list[str]) -> list[list[float]]:
     """
     if not texts:
         return []
+    if settings.OPENROUTER_API_KEY:
+        return await _embed_openrouter(texts)
     if not settings.GEMINI_API_KEY:
         logger.warning("[EMBED] GEMINI_API_KEY not set — cannot embed")
         return [[0.0] * settings.EMBED_DIM for _ in texts]
