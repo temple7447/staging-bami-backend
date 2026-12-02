@@ -17,6 +17,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Upload
 from fastapi.concurrency import run_in_threadpool
 from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -29,7 +30,9 @@ from core.db_helpers import find_all, find_one, save
 from core.security import get_current_user
 from models.base import gen_uuid
 from models.carwash import CarWashStation, ChargeTicket
+from models.transaction import Transaction
 from models.user import User
+from models.wallet import Wallet
 from services import llm
 from utils import sms_service
 from utils.time_utils import utcnow
@@ -39,7 +42,7 @@ logger = logging.getLogger("bamihost")
 
 DEVICE_TYPES = ("phone", "tablet", "powerbank", "laptop", "other")
 CHARGE_TYPES = ("standard", "fast")
-PAYMENT_METHODS = ("cash", "transfer", "pos", "none")
+PAYMENT_METHODS = ("cash", "transfer", "pos", "wallet", "none")
 _MAX_PHOTO_BYTES = 10 * 1024 * 1024
 _MAX_CODE_TRIES = 5
 _MAX_RESENDS = 3
@@ -99,6 +102,47 @@ def _upload(data: bytes, station_id: str) -> dict:
     cloudinary.config(cloud_name=settings.CLOUDINARY_CLOUD_NAME, api_key=settings.CLOUDINARY_API_KEY,
                       api_secret=settings.CLOUDINARY_API_SECRET)
     return cloudinary.uploader.upload(data, folder=f"bamihost/charge/{station_id}", resource_type="image")
+
+
+async def _customer_wallet(db: AsyncSession, key: str) -> Wallet:
+    """The wallet of the one active account on the customer's phone number."""
+    users = [u for u in (await db.execute(select(User).where(User.is_active == True, User.phone.like(f"%{key[-4:]}%")))).scalars()
+             if phone_key(u.phone) == key]
+    if len(users) != 1:
+        raise HTTPException(status_code=400, detail="This number has no Bami wallet we can charge. Take another payment."
+                            if not users else "More than one account uses this number. Take another payment.")
+    wallet = await find_one(db, Wallet, Wallet.user_id == users[0].id, Wallet.is_active == True)
+    if not wallet:
+        raise HTTPException(status_code=400, detail="This number has no Bami wallet we can charge. Take another payment.")
+    return wallet
+
+
+async def _pay_from_wallet(db: AsyncSession, ticket: ChargeTicket, station_name: str, actor_id: str, note=None) -> None:
+    """Close the ticket and take the set price from the customer's wallet in one
+    transaction. Both updates are conditional, so a double tap cannot pay twice
+    and the balance cannot go negative."""
+    wallet = await _customer_wallet(db, ticket.customer_key)
+    ticket_id, price, wallet_id, owner_id = ticket.id, ticket.price, wallet.id, wallet.user_id
+    now = utcnow()
+    closed = await db.execute(update(ChargeTicket)
+        .where(ChargeTicket.id == ticket_id, ChargeTicket.status.in_(("charging", "ready")))
+        .values(status="collected", collected_at=now, collected_by=actor_id, amount_paid=price,
+                payment_method="wallet", collected_note=note)
+        .execution_options(synchronize_session=False))
+    if not closed.rowcount:
+        await db.rollback()
+        raise HTTPException(status_code=400, detail="This device has already been handed over")
+    taken = await db.execute(update(Wallet).where(Wallet.id == wallet_id, Wallet.balance >= price)
+        .values(balance=Wallet.balance - price, total_spent=Wallet.total_spent + price, updated_at=now)
+        .execution_options(synchronize_session=False))
+    if not taken.rowcount:
+        await db.rollback()
+        raise HTTPException(status_code=400, detail="The customer's wallet balance is too low")
+    db.add(Transaction(id=gen_uuid(), user=owner_id, wallet_id=wallet_id, amount=price, type="phone_charge_payment",
+                       status="completed", method="wallet", reference=f"CHARGE-{ticket_id}",
+                       description=f"{station_name}: charging payment", created_by=actor_id))
+    await db.commit()
+    await db.refresh(ticket)
 
 
 async def _names(db: AsyncSession, ids) -> dict:
@@ -243,6 +287,9 @@ async def create_ticket(
     texted = await _notify(ticket.customer_phone,
         f"{station.name}: we have your {device_type} (tag {tag}). Pickup code: {code}. "
         f"Price: N{ticket.price:,.0f}. Show this code to collect it.")
+    if texted:
+        ticket.code_texted = True
+        await save(db, ticket)
     out = _ticket(ticket, user.name, _overdue_hours(station))
     # The code is shown to the attendant only when the customer could not be texted.
     return {"success": True, "data": out, "code_texted": texted, "code": None if texted else code}
@@ -313,7 +360,15 @@ async def collect(ticket_id: str, body: Collect, db: AsyncSession = Depends(get_
         raise HTTPException(status_code=400, detail=f"This device is already {ticket.status}")
     if body.payment_method not in PAYMENT_METHODS:
         raise HTTPException(status_code=400, detail="Choose how the customer paid")
-    if body.payment_method != "none" and body.amount <= 0:
+    if body.payment_method == "wallet":
+        # The customer's own code is the permission to take money from their wallet.
+        if body.override_reason:
+            raise HTTPException(status_code=400, detail="A wallet payment needs the customer's pickup code")
+        if ticket.price <= 0:
+            raise HTTPException(status_code=400, detail="No price is set for this device. Take another payment.")
+        if not ticket.code_texted:
+            raise HTTPException(status_code=400, detail="Text the customer a new code first, then try the wallet again")
+    elif body.payment_method != "none" and body.amount <= 0:
         raise HTTPException(status_code=400, detail="Enter the amount the customer paid")
     note = None
     if body.override_reason:
@@ -327,6 +382,9 @@ async def collect(ticket_id: str, body: Collect, db: AsyncSession = Depends(get_
         await save(db, ticket)
         if not body.code or not hmac.compare_digest(_hash(ticket.id, body.code.strip()), ticket.code_hash):
             raise HTTPException(status_code=400, detail="That code is not right")
+    if body.payment_method == "wallet":
+        await _pay_from_wallet(db, ticket, station.name, user.id)
+        return {"success": True, "data": _ticket(ticket, overdue_hours=_overdue_hours(station))}
     ticket.status, ticket.collected_at, ticket.collected_by, ticket.collected_note = "collected", utcnow(), user.id, note
     ticket.amount_paid = 0 if body.payment_method == "none" else body.amount
     ticket.payment_method = body.payment_method
@@ -346,6 +404,7 @@ async def resend_code(ticket_id: str, db: AsyncSession = Depends(get_db), user: 
     if not await _notify(ticket.customer_phone, f"{station.name}: your new pickup code is {code} (tag {ticket.tag})."):
         raise HTTPException(status_code=502, detail="Couldn't text the customer. Try again, or ask the station admin.")
     ticket.code_hash, ticket.code_attempts, ticket.code_resends = _hash(ticket.id, code), 0, ticket.code_resends + 1
+    ticket.code_texted = True
     await save(db, ticket)
     return {"success": True, "message": "New code sent to the customer"}
 
@@ -359,8 +418,28 @@ async def void_ticket(ticket_id: str, body: Void, db: AsyncSession = Depends(get
     ticket, station = await _ticket_for(db, user, ticket_id, "admin")
     if ticket.status == "void":
         raise HTTPException(status_code=400, detail="This ticket is already cancelled")
-    ticket.status, ticket.voided_at, ticket.voided_by, ticket.void_reason = "void", utcnow(), user.id, body.reason.strip()
-    await save(db, ticket)
+    refund = ticket.amount_paid if ticket.status == "collected" and ticket.payment_method == "wallet" else 0
+    previous, reason = ticket.status, body.reason.strip()
+    done = await db.execute(update(ChargeTicket).where(ChargeTicket.id == ticket.id, ChargeTicket.status == previous)
+        .values(status="void", voided_at=utcnow(), voided_by=user.id, void_reason=reason)
+        .execution_options(synchronize_session=False))
+    if not done.rowcount:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="This ticket just changed. Try again.")
+    if refund:   # cancelling a wallet-paid ticket gives the money back
+        paid = await find_one(db, Transaction, Transaction.reference == f"CHARGE-{ticket.id}",
+                              Transaction.type == "phone_charge_payment")
+        wallet = await db.get(Wallet, paid.wallet_id) if paid else None
+        if wallet:
+            await db.execute(update(Wallet).where(Wallet.id == wallet.id)
+                .values(balance=Wallet.balance + paid.amount, total_spent=Wallet.total_spent - paid.amount, updated_at=utcnow())
+                .execution_options(synchronize_session=False))
+            db.add(Transaction(id=gen_uuid(), user=paid.user, wallet_id=wallet.id, amount=paid.amount,
+                               type="phone_charge_refund", status="completed", method="wallet",
+                               reference=f"CHARGE-REFUND-{ticket.id}", description=f"{station.name}: charging refund",
+                               created_by=user.id))
+    await db.commit()
+    await db.refresh(ticket)
     return {"success": True, "data": _ticket(ticket, overdue_hours=_overdue_hours(station))}
 
 

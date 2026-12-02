@@ -228,6 +228,9 @@ class ChargeTicket(Base):
     code_hash: Mapped[str] = mapped_column(String(64))
     code_attempts: Mapped[int] = mapped_column(Integer, default=0)
     code_resends: Mapped[int] = mapped_column(Integer, default=0)
+    # True only while the current code is known to the customer alone (it was texted,
+    # never shown to staff). Required before the code can authorise a wallet payment.
+    code_texted: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     received_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
     ready_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     collected_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
