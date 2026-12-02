@@ -40,7 +40,7 @@ from core.authz import (
     STATION_ROLES, station_role, has_station_role, require_station_role,
     require_station_access, accessible_station_ids,
 )
-from core.contact_unique import real_email
+from core.contact_unique import real_email, phone_key
 from core.db_helpers import find_one, find_all, save, count, sum_col
 from core.contact_unique import ensure_unique_contact
 from core.config import settings
@@ -413,6 +413,17 @@ async def add_station_staff(
         raise HTTPException(status_code=409, detail="This person is already the station owner (admin)")
 
     user = await find_one(db, User, func.lower(User.email) == email)
+    if not user:
+        # Someone who already has an account (e.g. staff at another of your businesses)
+        # is recognised by their phone number, so one person can work in several.
+        key = phone_key(phone)
+        same = [u for u in (await db.execute(select(User).where(
+            User.is_active == True, User.phone.like(f"%{key[-4:]}%")))).scalars() if phone_key(u.phone) == key]
+        if len(same) > 1:
+            raise HTTPException(status_code=409, detail="More than one account uses this number. Add them by their email.")
+        user = same[0] if same else None
+    if user and station.owner == user.id:
+        raise HTTPException(status_code=409, detail="This person is already the station owner (admin)")
     await ensure_unique_contact(db, phone=phone, exclude_user_ids=[user.id if user else None])
     created = False
     password = None
@@ -428,7 +439,7 @@ async def add_station_staff(
 
     members = [m for m in (station.members or [])
                if not (isinstance(m, dict) and m.get("user_id") == user.id)]
-    members.append({"user_id": user.id, "email": email, "role": role})
+    members.append({"user_id": user.id, "email": user.email, "role": role})
     station.members = members
     station.updated_by = actor.id
     station.updated_at = utcnow()
@@ -1523,3 +1534,59 @@ async def wash_statistics(
         "types": [{"type": t, "cars": n} for t, n in types.most_common()],
         "frequent": frequent[:20],
     }}
+
+
+# ── one person, several businesses ───────────────────────────────────────────
+
+async def _admin_stations(db: AsyncSession, user: User) -> list[CarWashStation]:
+    items = await find_all(db, CarWashStation, CarWashStation.is_active == True,
+                           order_by=CarWashStation.name.asc())
+    return [s for s in items if station_role(s, user) == "admin"]
+
+
+def _member_ids(station: CarWashStation) -> set:
+    return {m.get("user_id") for m in (station.members or []) if isinstance(m, dict)}
+
+
+@router.get("/team/{user_id}")
+async def get_team_member(user_id: str, db: AsyncSession = Depends(get_db), actor: User = Depends(get_current_user)):
+    """Which of the caller's businesses this staff member works in."""
+    mine = await _admin_stations(db, actor)
+    if not any(user_id in _member_ids(s) for s in mine):
+        raise HTTPException(status_code=404, detail="Staff member not found")
+    return {"success": True, "data": [
+        {"id": s.id, "name": s.name, "kind": s.kind, "assigned": user_id in _member_ids(s),
+         "is_owner": s.owner == user_id} for s in mine]}
+
+
+class TeamAssign(_Body):
+    station_ids: list[str]
+
+
+@router.put("/team/{user_id}")
+async def set_team_member(user_id: str, body: TeamAssign, db: AsyncSession = Depends(get_db),
+                          actor: User = Depends(get_current_user)):
+    """Set which of the caller's businesses someone works in. Only people already
+    on the caller's team can be moved around, and only among businesses the caller
+    administers; other owners' businesses are never touched."""
+    mine = await _admin_stations(db, actor)
+    if not any(user_id in _member_ids(s) for s in mine):
+        raise HTTPException(status_code=404, detail="Staff member not found")
+    wanted = set(body.station_ids)
+    if wanted - {s.id for s in mine}:
+        raise HTTPException(status_code=404, detail="Business not found")
+    person = await db.get(User, user_id)
+    if not person or not person.is_active:
+        raise HTTPException(status_code=404, detail="Staff member not found")
+    for s in mine:
+        has = user_id in _member_ids(s)
+        if s.id in wanted and not has and s.owner != user_id:
+            s.members = [*(s.members or []), {"user_id": user_id, "email": person.email, "role": "staff"}]
+        elif s.id not in wanted and has:
+            s.members = [m for m in s.members if not (isinstance(m, dict) and m.get("user_id") == user_id)]
+        else:
+            continue
+        s.updated_by, s.updated_at = actor.id, utcnow()
+        db.add(s)
+    await db.commit()
+    return {"success": True, "message": "Businesses updated"}
