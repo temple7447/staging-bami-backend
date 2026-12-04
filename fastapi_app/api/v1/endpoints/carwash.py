@@ -28,8 +28,9 @@ from jose import JWTError, jwt
 from models.carwash import (
     CarWashStation, CarWashVehicle, CarWashService, CarWashAddon,
     CarWashOrder, CarWashOrderItem, CarWashStatusEvent, CarWashQrPayment,
-    CarWashSupportTicket, CarWashRecord,
+    CarWashSupportTicket, CarWashRecord, ChargeTicket,
 )
+from models.activity import StationActivity
 from models.user import User
 from models.wallet import Wallet
 from models.transaction import Transaction
@@ -51,6 +52,7 @@ from utils.onboarding import login_identity, deliver_credentials
 from utils.time_utils import utcnow
 from utils import sms_service
 from services import llm
+from utils import activity
 
 router = APIRouter(prefix="/carwash", tags=["Car Wash"])
 logger = logging.getLogger("bamihost")
@@ -445,6 +447,7 @@ async def add_station_staff(
     station.updated_at = utcnow()
     await save(db, station)
 
+    await activity.record(db, station_id, actor, "staff_added", f"Added {user.name} to the team", user.id)
     credentials_sent = False
     cred = {}
     if body.sendCredentials and password:
@@ -480,6 +483,7 @@ async def reset_station_staff_password(
     password = generate_temp_password(6)
     worker.password = hash_password(password)
     await save(db, worker)
+    await activity.record(db, station_id, actor, "password_reset", f"New password created for {worker.name}", worker.id)
     cred = await deliver_credentials(worker.name, real_email(worker.email), worker.phone, password)
     return {"success": True, "message": "New password created",
             "data": {"userId": worker.id, "name": worker.name, "phone": worker.phone,
@@ -593,6 +597,7 @@ async def create_station_service(
     _check_type_prices(body.type_prices)
     service = CarWashService(id=gen_uuid(), station_id=station_id, **body.model_dump())
     await save(db, service)
+    await activity.record(db, station_id, user, "price_set", f"Added service {service.name} at N{service.base_price:,.0f}", service.id)
     return {"success": True, "data": _service(service)}
 
 
@@ -612,6 +617,7 @@ async def update_service(
         setattr(service, k, v)
     service.updated_at = utcnow()
     await save(db, service)
+    await activity.record(db, service.station_id, user, "price_set", f"Changed service {service.name}: N{service.base_price:,.0f}", service.id)
     return {"success": True, "data": _service(service)}
 
 
@@ -1289,6 +1295,8 @@ def _record(r: CarWashRecord, worker_name: Optional[str] = None, repeat: bool = 
         "service_name": r.service_name, "amount": r.amount, "payment_method": r.payment_method,
         # Marked as UTC so phones and browsers show local time, not UTC.
         "vehicle_type": r.vehicle_type, "list_price": r.list_price,
+        "make": r.make, "model": r.model, "color": r.color,
+        "customer_name": r.customer_name, "customer_phone": r.customer_phone,
         "below_price": r.list_price is not None and r.amount < r.list_price,
         "washed_at": r.washed_at.isoformat() + "Z", "voided": r.voided_at is not None,
         "void_reason": r.void_reason, "repeat_today": repeat,
@@ -1303,22 +1311,31 @@ def _upload_photo(data: bytes, station_id: str) -> dict:
 
 _PLATE_SYSTEM = (
     "You look at photos taken at a car wash in Nigeria. Reply with only JSON: "
-    '{"plate": "...", "type": "..."}. '
+    '{"plate": "...", "type": "...", "make": "...", "model": "...", "color": "..."}. '
     "plate: the characters of the main vehicle's plate number as printed, without the state name "
     'or slogan; use "NONE" if you cannot read every character with confidence. Never guess it. '
-    "type: one of " + ", ".join(VEHICLE_TYPES) + ' (saloon includes hatchbacks), or "NONE".'
+    "type: one of " + ", ".join(VEHICLE_TYPES) + ' (saloon includes hatchbacks), or "NONE". '
+    "make and model: only when badges or the shape make them clear, otherwise an empty string. "
+    "color: the main body colour in one or two words."
 )
 
 
-def _parse_scan(answer: str) -> tuple[Optional[str], Optional[str]]:
-    """-> (plate, vehicle_type) from the model's reply; None for anything unclear."""
+def _text(value, size: int) -> Optional[str]:
+    """A tidied short text, or None for blanks and the model's ways of saying unknown."""
+    out = " ".join(str(value or "").split())[:size]
+    return None if out.lower() in ("", "none", "unknown", "n/a", "null") else out
+
+
+def _parse_scan(answer: str) -> dict:
+    """What the model saw; None for anything unclear."""
     match = re.search(r"\{.*?\}", answer, re.S)
     try:
         got = json.loads(match.group(0)) if match else {}
     except ValueError:
         got = {}
     kind = str(got.get("type", "")).strip().lower()
-    return _clean_plate(str(got.get("plate", "NONE"))), kind if kind in VEHICLE_TYPES else None
+    return {"plate": _clean_plate(str(got.get("plate", "NONE"))), "vehicle_type": kind if kind in VEHICLE_TYPES else None,
+            "make": _text(got.get("make"), 60), "model": _text(got.get("model"), 80), "color": _text(got.get("color"), 30)}
 
 
 def _clean_plate(answer: str) -> Optional[str]:
@@ -1349,8 +1366,9 @@ async def read_plate(
     or retypes it, and nothing is saved here. Never fails the worker's flow."""
     await _get_station_or_404(db, station_id)
     await require_station_access(db, user, station_id, "staff")
+    nothing = _parse_scan("")
     if not llm.can_read_images():
-        return {"success": True, "data": {"available": False, "plate": None, "vehicle_type": None}}
+        return {"success": True, "data": {"available": False, **nothing}}
     data = await photo.read(_MAX_PHOTO_BYTES + 1)
     if len(data) > _MAX_PHOTO_BYTES:
         raise HTTPException(status_code=413, detail="That photo is too large")
@@ -1359,12 +1377,12 @@ async def read_plate(
     except Exception:
         raise HTTPException(status_code=400, detail="A photo of the car is required")
     try:
-        plate, kind = _parse_scan(await llm.read_image(
-            _PLATE_SYSTEM, "Plate number and vehicle type?", jpeg, max_tokens=80))
+        found = _parse_scan(await llm.read_image(
+            _PLATE_SYSTEM, "Plate, type, make, model and colour?", jpeg, max_tokens=160))
     except Exception as e:  # noqa: BLE001 - the worker can always type it
         logger.warning("[CARWASH] plate reading failed: %s", e)
-        plate, kind = None, None
-    return {"success": True, "data": {"available": True, "plate": plate, "vehicle_type": kind}}
+        found = nothing
+    return {"success": True, "data": {"available": True, **found}}
 
 
 @router.post("/stations/{station_id}/records", status_code=201)
@@ -1377,6 +1395,12 @@ async def create_wash_record(
     payment_method: str = Form("cash"),
     service_id: Optional[str] = Form(None),
     vehicle_type: Optional[str] = Form(None),
+    make: Optional[str] = Form(None),
+    model: Optional[str] = Form(None),
+    color: Optional[str] = Form(None),
+    customer_name: Optional[str] = Form(None),
+    customer_phone: Optional[str] = Form(None),
+    marketing_ok: bool = Form(False),
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
@@ -1412,6 +1436,10 @@ async def create_wash_record(
     if vehicle_type and vehicle_type not in VEHICLE_TYPES:
         raise HTTPException(status_code=400, detail="Choose the car type")
 
+    customer_phone = (customer_phone or "").strip()[:20] or None
+    if customer_phone and len(phone_key(customer_phone)) < 10:
+        raise HTTPException(status_code=400, detail="Check the customer's phone number, or leave it empty")
+
     data = await photo.read(_MAX_PHOTO_BYTES + 1)
     if len(data) > _MAX_PHOTO_BYTES:
         raise HTTPException(status_code=413, detail="That photo is too large")
@@ -1431,6 +1459,9 @@ async def create_wash_record(
         photo_public_id=uploaded.get("public_id"), service_id=service.id if service else None,
         service_name=service.name if service else None, amount=amount, payment_method=payment_method,
         washed_at=utcnow(), vehicle_type=vehicle_type or None,
+        make=_text(make, 60), model=_text(model, 80), color=_text(color, 30),
+        customer_name=_text(customer_name, 120), customer_phone=customer_phone,
+        marketing_ok=bool(marketing_ok and customer_phone),
         list_price=_price_for(service, vehicle_type) if service else None,
     )
     try:
@@ -1438,6 +1469,9 @@ async def create_wash_record(
     except IntegrityError:  # the same upload arrived twice at once
         await db.rollback()
         return {"success": True, "data": _record(await already_saved(), worker_name)}
+    car = " ".join(x for x in (record.color, record.make, record.model) if x)
+    await activity.record(db, station_id, user, "wash_recorded",
+                          f"Washed {record.plate}{f' ({car})' if car else ''}: N{record.amount:,.0f} {record.payment_method}", record.id)
     return {"success": True, "data": _record(record, worker_name)}
 
 
@@ -1502,6 +1536,7 @@ async def void_wash_record(
     record.voided_by = user.id
     record.void_reason = body.reason.strip()
     await save(db, record)
+    await activity.record(db, record.station_id, user, "wash_cancelled", f"Cancelled wash of {record.plate}: {record.void_reason}", record.id)
     return {"success": True, "data": _record(record)}
 
 
@@ -1578,6 +1613,7 @@ async def set_team_member(user_id: str, body: TeamAssign, db: AsyncSession = Dep
     person = await db.get(User, user_id)
     if not person or not person.is_active:
         raise HTTPException(status_code=404, detail="Staff member not found")
+    changes = []
     for s in mine:
         has = user_id in _member_ids(s)
         if s.id in wanted and not has and s.owner != user_id:
@@ -1588,5 +1624,151 @@ async def set_team_member(user_id: str, body: TeamAssign, db: AsyncSession = Dep
             continue
         s.updated_by, s.updated_at = actor.id, utcnow()
         db.add(s)
+        changes.append((s.id, "staff_added" if s.id in wanted else "staff_removed",
+                        f"{'Added' if s.id in wanted else 'Removed'} {person.name}"))
     await db.commit()
+    for station_id, action, summary in changes:
+        await activity.record(db, station_id, actor, action, summary, user_id)
     return {"success": True, "message": "Businesses updated"}
+
+
+# ── returning cars, customers, diary ─────────────────────────────────────────
+
+@router.get("/stations/{station_id}/cars/{plate}")
+async def known_car(station_id: str, plate: str, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    """What we already know about a car that has been here before, to fill the form."""
+    await _get_station_or_404(db, station_id)
+    await require_station_access(db, user, station_id, "staff")
+    key = re.sub(r"[^A-Z0-9]", "", plate.upper())
+    visits = await find_all(db, CarWashRecord, CarWashRecord.station_id == station_id, CarWashRecord.plate_key == key,
+                            CarWashRecord.voided_at == None,  # noqa: E711
+                            order_by=CarWashRecord.washed_at.desc()) if key else []
+    if not visits:
+        return {"success": True, "data": {"visits": 0}}
+    latest = lambda field: next((getattr(v, field) for v in visits if getattr(v, field)), None)
+    contact = next((v for v in visits if v.customer_phone), None)
+    return {"success": True, "data": {
+        "visits": len(visits), "last_visit": visits[0].washed_at.isoformat() + "Z",
+        "vehicle_type": latest("vehicle_type"), "make": latest("make"), "model": latest("model"), "color": latest("color"),
+        "customer_name": latest("customer_name"), "customer_phone": contact.customer_phone if contact else None,
+        "marketing_ok": bool(contact and contact.marketing_ok)}}
+
+
+@router.get("/ai-status")
+async def ai_status(user: User = Depends(get_current_user)):
+    return {"success": True, "data": {"image_recognition": llm.can_read_images(), "text": llm.is_configured()}}
+
+
+@router.get("/stations/{station_id}/activity")
+async def station_activity(station_id: str, day: Optional[str] = None, db: AsyncSession = Depends(get_db),
+                           user: User = Depends(get_current_user)):
+    """Everything that happened on a day (Nigerian time). Station admin only."""
+    await _get_station_or_404(db, station_id)
+    await require_station_access(db, user, station_id, "admin")
+    try:
+        date = datetime.strptime(day, "%Y-%m-%d") if day else (utcnow() + _LAGOS).replace(hour=0, minute=0, second=0, microsecond=0)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="day must look like 2026-01-31")
+    start = date - _LAGOS
+    items = await find_all(db, StationActivity, StationActivity.station_id == station_id,
+                           StationActivity.at >= start, StationActivity.at < start + timedelta(days=1),
+                           order_by=StationActivity.at.desc())
+    return {"success": True, "day": date.strftime("%Y-%m-%d"), "data": [
+        {"id": a.id, "actor_name": a.actor_name, "action": a.action, "summary": a.summary,
+         "at": a.at.isoformat() + "Z"} for a in items]}
+
+
+async def _customers(db: AsyncSession, user: User) -> tuple[list[dict], list[CarWashStation]]:
+    """People who left a phone number at any business the caller administers."""
+    mine = await _admin_stations(db, user)
+    ids = [s.id for s in mine]
+    if not ids:
+        return [], mine
+    washes = await find_all(db, CarWashRecord, CarWashRecord.station_id.in_(ids),
+                            CarWashRecord.customer_phone != None, CarWashRecord.voided_at == None)  # noqa: E711
+    charges = await find_all(db, ChargeTicket, ChargeTicket.station_id.in_(ids), ChargeTicket.status != "void")
+    names = {s.id: s.name for s in mine}
+    visits = [(r.washed_at, r.customer_phone, r.customer_name, r.station_id, " ".join(x for x in (r.make, r.model) if x) or r.plate,
+               r.amount, r.marketing_ok) for r in washes]
+    visits += [(t.received_at, t.customer_phone, t.customer_name, t.station_id, " ".join(x for x in (t.brand, t.model) if x) or t.device_type,
+                t.amount_paid or 0, t.marketing_ok) for t in charges]
+    people: dict[str, dict] = {}
+    for at, phone, name, station_id, item, amount, ok in sorted(visits, key=lambda v: v[0]):
+        p = people.setdefault(phone_key(phone), {"key": phone_key(phone), "name": None, "visits": 0, "amount": 0,
+                                                 "businesses": [], "items": []})
+        # The latest visit decides: a customer who now says no is no longer messaged.
+        p.update(phone=phone, name=name or p["name"], last_visit=at.isoformat() + "Z", marketing_ok=bool(ok))
+        p["visits"] += 1
+        p["amount"] += amount
+        if names[station_id] not in p["businesses"]:
+            p["businesses"].append(names[station_id])
+        if item and item not in p["items"]:
+            p["items"] = [*p["items"], item][-4:]
+    return sorted(people.values(), key=lambda p: p["last_visit"], reverse=True), mine
+
+
+@router.get("/customers")
+async def list_customers(db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    people, mine = await _customers(db, user)
+    if not mine:
+        raise HTTPException(status_code=403, detail="Only a business owner can see customers")
+    return {"success": True, "data": people}
+
+
+class MessageDraft(_Body):
+    about: str = Field(min_length=3, max_length=300)
+
+
+@router.post("/customers/draft")
+async def draft_message(body: MessageDraft, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    """AI writes a suggestion from the owner's topic. No customer data is sent."""
+    mine = await _admin_stations(db, user)
+    if not mine:
+        raise HTTPException(status_code=403, detail="Only a business owner can message customers")
+    if not llm.is_configured():
+        raise HTTPException(status_code=503, detail="AI is not set up on the server")
+    try:
+        text = await llm.text(
+            "Write one friendly SMS to customers of a small Nigerian business, under 140 characters, plain text, "
+            "no links, no emojis, and do not invent prices, dates or offers that were not given. Reply with the message only.",
+            f"Business names: {', '.join(s.name for s in mine[:3])}. Tell them about: {body.about}", max_tokens=120)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[CUSTOMERS] draft failed: %s", e)
+        raise HTTPException(status_code=502, detail="The AI couldn't write it just now. Type your own message.")
+    return {"success": True, "data": {"message": text.strip().strip('"')[:300]}}
+
+
+_MAX_RECIPIENTS = 100
+_MAX_BROADCASTS_PER_DAY = 3
+
+
+class Broadcast(_Body):
+    message: str = Field(min_length=10, max_length=300)
+    keys: list[str] = Field(min_length=1, max_length=_MAX_RECIPIENTS)
+
+
+@router.post("/customers/message")
+async def message_customers(body: Broadcast, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    """Text chosen customers. Only those who agreed to offers are ever messaged."""
+    people, mine = await _customers(db, user)
+    if not mine:
+        raise HTTPException(status_code=403, detail="Only a business owner can message customers")
+    chosen = [p for p in people if p["key"] in set(body.keys) and p["marketing_ok"]]
+    if not chosen:
+        raise HTTPException(status_code=400, detail="None of those customers has agreed to receive offers")
+    if not sms_service.is_configured():
+        raise HTTPException(status_code=503, detail="SMS is not set up on the server")
+    recent = await count(db, StationActivity, StationActivity.actor_id == user.id, StationActivity.action == "message_sent",
+                         StationActivity.at >= utcnow() - timedelta(days=1))
+    if recent >= _MAX_BROADCASTS_PER_DAY:
+        raise HTTPException(status_code=429, detail=f"You can send {_MAX_BROADCASTS_PER_DAY} customer messages a day")
+    message = f"{body.message.strip()} Reply STOP to opt out."
+    sent = 0
+    # Written first, so the daily limit holds even if sending is interrupted.
+    await activity.record(db, mine[0].id, user, "message_sent", f"Message to {len(chosen)} customers: {body.message.strip()}")
+    for p in chosen:
+        try:
+            sent += bool((await sms_service.send_sms(p["phone"], message)).get("success"))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("[CUSTOMERS] SMS failed: %s", e)
+    return {"success": True, "data": {"chosen": len(chosen), "sent": sent, "skipped": len(set(body.keys)) - len(chosen)}}

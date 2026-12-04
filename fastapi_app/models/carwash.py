@@ -189,6 +189,13 @@ class CarWashRecord(Base):
     service_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     amount: Mapped[float] = mapped_column(Money, default=0.0)
     vehicle_type: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    make: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    model: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    color: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    customer_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    customer_phone: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    # The customer agreed to receive news and offers. Nothing promotional is sent without it.
+    marketing_ok: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     # The set price when the wash was recorded, to compare with what was taken.
     list_price: Mapped[float | None] = mapped_column(Money, nullable=True)
     payment_method: Mapped[str] = mapped_column(String(20), default="cash")  # cash|transfer|pos|none
@@ -216,6 +223,8 @@ class ChargeTicket(Base):
     brand: Mapped[str | None] = mapped_column(String(60), nullable=True)
     model: Mapped[str | None] = mapped_column(String(80), nullable=True)
     condition: Mapped[str | None] = mapped_column(Text, nullable=True)   # damage seen at drop-off
+    color: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    marketing_ok: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     photo_url: Mapped[str] = mapped_column(Text)
     photo_public_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     customer_name: Mapped[str | None] = mapped_column(String(120), nullable=True)

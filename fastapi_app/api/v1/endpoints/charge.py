@@ -34,7 +34,7 @@ from models.transaction import Transaction
 from models.user import User
 from models.wallet import Wallet
 from services import llm
-from utils import sms_service
+from utils import activity, sms_service
 from utils.time_utils import utcnow
 
 router = APIRouter(prefix="/charge", tags=["Phone Charging"])
@@ -77,7 +77,7 @@ def _ticket(t: ChargeTicket, worker: Optional[str] = None, overdue_hours: int = 
     return {
         "id": t.id, "station_id": t.station_id, "worker_name": worker, "tag": t.tag, "slot": t.slot,
         "device_type": t.device_type, "charge_type": t.charge_type, "brand": t.brand, "model": t.model,
-        "condition": t.condition, "photo_url": t.photo_url,
+        "condition": t.condition, "color": t.color, "photo_url": t.photo_url,
         "customer_name": t.customer_name, "customer_phone": t.customer_phone,
         "price": t.price, "amount_paid": t.amount_paid, "payment_method": t.payment_method,
         "below_price": t.status == "collected" and t.amount_paid is not None and t.amount_paid < t.price,
@@ -88,6 +88,10 @@ def _ticket(t: ChargeTicket, worker: Optional[str] = None, overdue_hours: int = 
         "collected_note": t.collected_note, "void_reason": t.void_reason,
         "overdue": t.status in ("charging", "ready") and now - t.received_at > timedelta(hours=overdue_hours),
     }
+
+
+def _label(t: ChargeTicket) -> str:
+    return " ".join(x for x in (t.color, t.brand, t.model) if x) or t.device_type
 
 
 async def _notify(phone: str, message: str) -> bool:
@@ -171,6 +175,7 @@ async def save_settings(station_id: str, body: ChargeSettings, db: AsyncSession 
     station.settings = {**(station.settings or {}), **body.model_dump()}
     station.updated_by, station.updated_at = user.id, utcnow()
     await save(db, station)
+    await activity.record(db, station_id, user, "price_set", "Changed charging prices and settings")
     return {"success": True, "data": station.settings}
 
 
@@ -178,7 +183,7 @@ async def save_settings(station_id: str, body: ChargeSettings, db: AsyncSession 
 
 _SCAN_SYSTEM = (
     "You look at a photo of an electronic device handed in for charging at a charging point. "
-    'Reply with only JSON: {"device_type": "...", "brand": "...", "model": "...", "condition": "..."}. '
+    'Reply with only JSON: {"device_type": "...", "brand": "...", "model": "...", "color": "...", "condition": "..."}. '
     "device_type is one of " + ", ".join(DEVICE_TYPES) + ". brand and model: only if you can see or "
     "clearly recognise them, otherwise an empty string. condition: one short sentence about visible "
     'damage such as cracks, dents or missing parts, or "No visible damage". Never invent details.'
@@ -194,7 +199,7 @@ def _parse_device(answer: str) -> dict:
     clean = lambda v, n: " ".join(str(v or "").split())[:n] or None
     kind = str(got.get("device_type", "")).strip().lower()
     return {"device_type": kind if kind in DEVICE_TYPES else None, "brand": clean(got.get("brand"), 60),
-            "model": clean(got.get("model"), 80), "condition": clean(got.get("condition"), 200)}
+            "model": clean(got.get("model"), 80), "color": clean(got.get("color"), 30), "condition": clean(got.get("condition"), 200)}
 
 
 @router.post("/stations/{station_id}/scan")
@@ -202,7 +207,7 @@ async def scan_device(station_id: str, photo: UploadFile = File(...), db: AsyncS
                       user: User = Depends(get_current_user)):
     """A suggestion only; the attendant checks it. Never fails the drop-off."""
     await _station(db, user, station_id)
-    empty = {"device_type": None, "brand": None, "model": None, "condition": None}
+    empty = {"device_type": None, "brand": None, "model": None, "color": None, "condition": None}
     if not llm.can_read_images():
         return {"success": True, "data": {"available": False, **empty}}
     data = await photo.read(_MAX_PHOTO_BYTES + 1)
@@ -235,6 +240,8 @@ async def create_ticket(
     model: Optional[str] = Form(None),
     condition: Optional[str] = Form(None),
     slot: Optional[str] = Form(None),
+    color: Optional[str] = Form(None),
+    marketing_ok: bool = Form(False),
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
@@ -274,7 +281,7 @@ async def create_ticket(
     ticket = ChargeTicket(
         id=ticket_id, station_id=station_id, worker_id=user.id, client_ref=client_ref, tag=tag, slot=slot,
         device_type=device_type, charge_type=charge_type, brand=clean(brand, 60), model=clean(model, 80),
-        condition=clean(condition, 200), photo_url=uploaded["secure_url"], photo_public_id=uploaded.get("public_id"),
+        condition=clean(condition, 200), color=clean(color, 30), marketing_ok=marketing_ok, photo_url=uploaded["secure_url"], photo_public_id=uploaded.get("public_id"),
         customer_name=clean(customer_name, 120), customer_phone=customer_phone.strip()[:20], customer_key=key,
         price=_price(station, device_type, charge_type), code_hash=_hash(ticket_id, code), received_at=utcnow(),
     )
@@ -290,6 +297,7 @@ async def create_ticket(
     if texted:
         ticket.code_texted = True
         await save(db, ticket)
+    await activity.record(db, station_id, user, "device_in", f"Took in tag {tag}: {_label(ticket)}, price N{ticket.price:,.0f}", ticket.id)
     out = _ticket(ticket, user.name, _overdue_hours(station))
     # The code is shown to the attendant only when the customer could not be texted.
     return {"success": True, "data": out, "code_texted": texted, "code": None if texted else code}
@@ -341,6 +349,7 @@ async def mark_ready(ticket_id: str, db: AsyncSession = Depends(get_db), user: U
         raise HTTPException(status_code=400, detail=f"This device is already {ticket.status}")
     ticket.status, ticket.ready_at = "ready", utcnow()
     await save(db, ticket)
+    await activity.record(db, station.id, user, "device_ready", f"Tag {ticket.tag} ready: {_label(ticket)}", ticket.id)
     await _notify(ticket.customer_phone, f"{station.name}: your {ticket.device_type} (tag {ticket.tag}) is fully charged "
                                          f"and ready. Bring your pickup code.")
     return {"success": True, "data": _ticket(ticket, overdue_hours=_overdue_hours(station))}
@@ -384,11 +393,14 @@ async def collect(ticket_id: str, body: Collect, db: AsyncSession = Depends(get_
             raise HTTPException(status_code=400, detail="That code is not right")
     if body.payment_method == "wallet":
         await _pay_from_wallet(db, ticket, station.name, user.id)
+        await activity.record(db, station.id, user, "device_out", f"Handed over tag {ticket.tag}: N{ticket.amount_paid:,.0f} wallet", ticket.id)
         return {"success": True, "data": _ticket(ticket, overdue_hours=_overdue_hours(station))}
     ticket.status, ticket.collected_at, ticket.collected_by, ticket.collected_note = "collected", utcnow(), user.id, note
     ticket.amount_paid = 0 if body.payment_method == "none" else body.amount
     ticket.payment_method = body.payment_method
     await save(db, ticket)
+    await activity.record(db, station.id, user, "device_out",
+                          f"Handed over tag {ticket.tag}: N{ticket.amount_paid:,.0f} {ticket.payment_method}{'. ' + note if note else ''}", ticket.id)
     return {"success": True, "data": _ticket(ticket, overdue_hours=_overdue_hours(station))}
 
 
@@ -406,6 +418,7 @@ async def resend_code(ticket_id: str, db: AsyncSession = Depends(get_db), user: 
     ticket.code_hash, ticket.code_attempts, ticket.code_resends = _hash(ticket.id, code), 0, ticket.code_resends + 1
     ticket.code_texted = True
     await save(db, ticket)
+    await activity.record(db, station.id, user, "code_resent", f"New pickup code texted for tag {ticket.tag}", ticket.id)
     return {"success": True, "message": "New code sent to the customer"}
 
 
@@ -440,6 +453,8 @@ async def void_ticket(ticket_id: str, body: Void, db: AsyncSession = Depends(get
                                created_by=user.id))
     await db.commit()
     await db.refresh(ticket)
+    await activity.record(db, station.id, user, "device_cancelled",
+                          f"Cancelled tag {ticket.tag}: {reason}{f'. N{refund:,.0f} refunded' if refund else ''}", ticket.id)
     return {"success": True, "data": _ticket(ticket, overdue_hours=_overdue_hours(station))}
 
 
